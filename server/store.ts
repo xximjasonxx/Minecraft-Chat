@@ -96,14 +96,14 @@ export class LocalStore implements Store {
   async listConversations(ownerId: string): Promise<Conversation[]> {
     const data = await this.read();
     return Object.values(data.conversations)
-      .filter((item) => item.ownerId === ownerId)
+      .filter((item) => item.ownerId === ownerId && !item.archived)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
   async getConversation(ownerId: string, id: string): Promise<Conversation | null> {
     const data = await this.read();
     const value = data.conversations[id];
-    return value?.ownerId === ownerId ? value : null;
+    return value?.ownerId === ownerId && !value.archived ? value : null;
   }
 
   async createConversation(conversation: Conversation): Promise<void> {
@@ -115,15 +115,17 @@ export class LocalStore implements Store {
 
   async saveConversation(conversation: Conversation): Promise<void> {
     await this.update((data) => {
-      if (data.conversations[conversation.id]?.ownerId !== conversation.ownerId) throw new Error("Chat no longer exists.");
+      const current = data.conversations[conversation.id];
+      if (current?.ownerId !== conversation.ownerId || current.archived) throw new Error("Chat no longer exists.");
       data.conversations[conversation.id] = conversation;
     });
   }
 
-  async deleteConversation(ownerId: string, id: string): Promise<boolean> {
+  async archiveConversation(ownerId: string, id: string): Promise<boolean> {
     return this.update((data) => {
-      if (data.conversations[id]?.ownerId !== ownerId) return false;
-      delete data.conversations[id];
+      const conversation = data.conversations[id];
+      if (conversation?.ownerId !== ownerId || conversation.archived) return false;
+      conversation.archived = true;
       return true;
     });
   }
@@ -160,6 +162,7 @@ export class LocalStore implements Store {
 
 type CosmosDocument<T> = { id: string; ownerId: string; kind: string; data: T };
 const cosmosDataPlaneVersion = "2020-07-15";
+const activeConversationCondition = 'FROM c WHERE c.kind = "conversation" AND (NOT IS_DEFINED(c.data.archived) OR c.data.archived != true)';
 
 export class CosmosStore implements Store {
   private readonly endpoint: URL;
@@ -201,6 +204,7 @@ export class CosmosStore implements Store {
       redirect: "error",
     });
     if (response.status === 404) throw Object.assign(new Error("Cosmos resource was not found."), { status: 404 });
+    if (response.status === 412) throw Object.assign(new Error("Chat no longer exists."), { status: 412 });
     if (!response.ok) throw new Error(`Cosmos request failed (${response.status}).`);
     return {
       data: await response.json() as T,
@@ -267,11 +271,12 @@ export class CosmosStore implements Store {
   }
   async listConversations(ownerId: string): Promise<Conversation[]> {
     return (await this.readKind<Conversation>(ownerId, "conversation"))
+      .filter((item) => !item.archived)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
   async getConversation(ownerId: string, id: string): Promise<Conversation | null> {
     const values = await this.readKind<Conversation>(ownerId, "conversation");
-    return values.find((item) => item.id === id) ?? null;
+    return values.find((item) => item.id === id && !item.archived) ?? null;
   }
   async createConversation(conversation: Conversation): Promise<void> {
     await this.request("POST", "/docs", conversation.ownerId, {
@@ -279,9 +284,10 @@ export class CosmosStore implements Store {
     });
   }
   async saveConversation(conversation: Conversation): Promise<void> {
-    await this.request("PUT", `/docs/${encodeURIComponent(conversation.id)}`, conversation.ownerId, {
-      id: conversation.id, ownerId: conversation.ownerId, kind: "conversation", data: conversation,
-    });
+    await this.request("PATCH", `/docs/${encodeURIComponent(conversation.id)}`, conversation.ownerId, {
+      condition: activeConversationCondition,
+      operations: [{ op: "replace", path: "/data", value: conversation }],
+    }, { "Content-Type": "application/json_patch+json" });
   }
   private async deleteDocument(ownerId: string, id: string): Promise<void> {
     const token = await managedIdentityToken("https://cosmos.azure.com/");
@@ -298,11 +304,18 @@ export class CosmosStore implements Store {
     });
     if (!response.ok) throw new Error(`Cosmos delete failed (${response.status}).`);
   }
-  async deleteConversation(ownerId: string, id: string): Promise<boolean> {
-    const conversation = await this.getConversation(ownerId, id);
-    if (!conversation) return false;
-    await this.deleteDocument(ownerId, id);
-    return true;
+  async archiveConversation(ownerId: string, id: string): Promise<boolean> {
+    try {
+      await this.request("PATCH", `/docs/${encodeURIComponent(id)}`, ownerId, {
+        condition: activeConversationCondition,
+        operations: [{ op: "set", path: "/data/archived", value: true }],
+      }, { "Content-Type": "application/json_patch+json" });
+      return true;
+    } catch (error) {
+      if (typeof error === "object" && error !== null && "status" in error
+        && (error.status === 404 || error.status === 412)) return false;
+      throw error;
+    }
   }
   async deleteConversations(ownerId: string): Promise<void> {
     const values = await this.readKind<Conversation>(ownerId, "conversation");

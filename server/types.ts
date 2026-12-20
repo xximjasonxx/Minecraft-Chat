@@ -37,6 +37,7 @@ export interface Conversation {
   title: string;
   updatedAt: string;
   messages: Message[];
+  archived?: boolean;
   contextSummary?: {
     text: string;
     throughMessageId: string;
@@ -71,7 +72,7 @@ export interface Store {
   getConversation(ownerId: string, id: string): Promise<Conversation | null>;
   createConversation(conversation: Conversation): Promise<void>;
   saveConversation(conversation: Conversation): Promise<void>;
-  deleteConversation(ownerId: string, id: string): Promise<boolean>;
+  archiveConversation(ownerId: string, id: string): Promise<boolean>;
   deleteConversations(ownerId: string): Promise<void>;
   createModRequest(request: ModRequest): Promise<void>;
   listModRequests(familyId: string): Promise<ModRequest[]>;

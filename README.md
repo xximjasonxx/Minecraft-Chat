@@ -52,7 +52,7 @@ npm run build
 - Chat works without a configured game folder. Mod requests and parent approvals are rejected until the parent has selected and saved the Minecraft instance path in Parent controls. The browser cannot safely expose an absolute directory path; the current local preview has a parent-only path field, and a future signed native helper must validate the canonical path before any local action.
 - The browser extension and Rust native host expose only a read-only status check. They accept no file paths, commands, download URLs, or installation actions. The parent API also rejects every install request with `409`; a reviewed plan is never an install signal.
 - Parent settings can store a Linux Minecraft instance path, but the web app never reads or modifies that directory.
-- Chat history is scoped to the current account. Use a chat's sidebar trash button to delete it, or the trash button by the profile to clear all chats. Both actions require confirmation. Local data is not automatically deleted by retention policy; protect the device and data directory accordingly.
+- Chat history is scoped to the current account. A chat's sidebar trash button archives it and hides it from normal chat history; the trash button by the profile permanently clears all chats, including archived ones. Both actions require confirmation. Local data is not automatically deleted by retention policy; protect the device and data directory accordingly.
 
 ## Azure mode (future operator configuration)
 

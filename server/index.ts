@@ -643,7 +643,7 @@ export function createAppServer(options: ServerOptions = {}): Server {
             return;
           }
           if (request.method === "DELETE" && !url.pathname.endsWith("/messages")) {
-            if (!(await store.deleteConversation(user.userId, conversationId))) {
+            if (!(await store.archiveConversation(user.userId, conversationId))) {
               sendJson(response, 404, { error: "That chat was not found." });
               return;
             }

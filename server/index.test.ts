@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { LocalStore } from "./store.ts";
+import { CosmosStore, LocalStore } from "./store.ts";
 import { createAppServer } from "./index.ts";
 import { getAuthConfig } from "./auth.ts";
 import { managedIdentityToken } from "./identity.ts";
-import { minecraftWriteTestPrompt } from "./types.ts";
+import { minecraftWriteTestPrompt, type Conversation } from "./types.ts";
 
 const { proposedFixtureWrite, runFixtureWrite } = createRequire(import.meta.url)("../electron/fixture.cjs");
 
@@ -102,7 +102,7 @@ test("chat data is scoped to the signed-in local profile", async () => {
   assert.equal(childParentSettings.status, 403);
 });
 
-test("deleting one chat preserves other chats and rejects another user's deletion", async () => {
+test("deleting one chat archives it while clear-all permanently removes history", async () => {
   const first = await (await api("/api/conversations", "child", { method: "POST", body: "{}" })).json() as { id: string };
   const second = await (await api("/api/conversations", "child", { method: "POST", body: "{}" })).json() as { id: string };
   const path = `/api/conversations/${first.id}`;
@@ -111,7 +111,93 @@ test("deleting one chat preserves other chats and rejects another user's deletio
   assert.equal((await api(path, "child", { method: "DELETE" })).status, 200);
   assert.equal((await api(path, "child")).status, 404);
   assert.equal((await api(path, "child", { method: "DELETE" })).status, 404);
+  assert.equal((await api(`${path}/messages`, "child", { method: "POST", body: '{"content":"hello"}' })).status, 404);
   assert.equal((await api(`/api/conversations/${second.id}`, "child")).status, 200);
+  for (const listPath of ["/api/conversations", "/api/bootstrap"]) {
+    const result = await (await api(listPath, "child")).json() as { conversations: Array<{ id: string }> };
+    assert.equal(result.conversations.some((item) => item.id === first.id), false);
+    assert.equal(result.conversations.some((item) => item.id === second.id), true);
+  }
+  let data = JSON.parse(await readFile(join(dataDirectory, "blocktalk.json"), "utf8"));
+  assert.equal(data.conversations[first.id].archived, true);
+  assert.equal((await api("/api/conversations", "child", { method: "DELETE" })).status, 200);
+  data = JSON.parse(await readFile(join(dataDirectory, "blocktalk.json"), "utf8"));
+  assert.equal(data.conversations[first.id], undefined);
+  assert.equal(data.conversations[second.id], undefined);
+});
+
+test("Cosmos-backed conversation routes archive one chat and clear all permanently", async () => {
+  const savedFetch = globalThis.fetch;
+  const keys = ["COSMOS_ENDPOINT", "IDENTITY_ENDPOINT", "IDENTITY_HEADER"] as const;
+  const previous = new Map(keys.map((key) => [key, process.env[key]]));
+  process.env.COSMOS_ENDPOINT = "https://cosmos-minecraft-cus-mx01.documents.azure.com/";
+  process.env.IDENTITY_ENDPOINT = "http://127.0.0.1:12345/msi/token";
+  process.env.IDENTITY_HEADER = "test-header";
+  const documents = new Map<string, { id: string; ownerId: string; kind: string; data: Conversation }>();
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input.toString());
+    if (url.port === "12345") return Response.json({ access_token: "test-token" });
+    if (url.hostname !== "cosmos-minecraft-cus-mx01.documents.azure.com") return savedFetch(input, init);
+    const headers = new Headers(init?.headers);
+    const [ownerId] = JSON.parse(headers.get("x-ms-documentdb-partitionkey")!) as [string];
+    const id = url.pathname.split("/").at(-1)!;
+    if (init?.method === "DELETE") {
+      documents.delete(`${ownerId}:${id}`);
+      return new Response(null, { status: 204 });
+    }
+    if (init?.method === "PATCH") {
+      const document = documents.get(`${ownerId}:${id}`);
+      if (!document) return new Response(null, { status: 404 });
+      if (document.data.archived) return new Response(null, { status: 412 });
+      const body = JSON.parse(String(init.body)) as { operations: Array<{ path: string; value: boolean }> };
+      assert.equal(body.operations[0].path, "/data/archived");
+      document.data.archived = body.operations[0].value;
+      return Response.json(document);
+    }
+    assert.equal(init?.method, "POST");
+    const body = JSON.parse(String(init.body));
+    if (headers.get("x-ms-documentdb-isquery")) {
+      const kind = body.parameters.find((parameter: { name: string }) => parameter.name === "@kind").value;
+      return Response.json({ Documents: [...documents.values()].filter((item) => item.ownerId === ownerId && item.kind === kind) });
+    }
+    documents.set(`${ownerId}:${body.id}`, body);
+    return Response.json(body);
+  };
+  const cosmosServer = createAppServer({
+    authConfig: { mode: "local-mock" },
+    mode: "local-mock",
+    store: new CosmosStore(),
+    assetsDirectory: join(dataDirectory, "missing-dist"),
+  }).listen(0, "127.0.0.1");
+  await once(cosmosServer, "listening");
+  const address = cosmosServer.address();
+  assert(address && typeof address === "object");
+  const request = (path: string, init?: RequestInit) => savedFetch(`http://127.0.0.1:${address.port}${path}`, {
+    ...init, headers: { "x-local-user": "child", ...(init?.body ? { "content-type": "application/json" } : {}) },
+  });
+  try {
+    const first = await (await request("/api/conversations", { method: "POST", body: "{}" })).json() as { id: string };
+    const second = await (await request("/api/conversations", { method: "POST", body: "{}" })).json() as { id: string };
+    const path = `/api/conversations/${first.id}`;
+    assert.equal((await request(path, { method: "DELETE" })).status, 200);
+    assert.equal(documents.get(`local-child:${first.id}`)?.data.archived, true);
+    assert.equal((await request(path)).status, 404);
+    assert.equal((await request(`${path}/messages`, { method: "POST", body: '{"content":"hello"}' })).status, 404);
+    for (const listPath of ["/api/conversations", "/api/bootstrap"]) {
+      const result = await (await request(listPath)).json() as { conversations: Array<{ id: string }> };
+      assert.deepEqual(result.conversations.map((item) => item.id), [second.id]);
+    }
+    assert.equal((await request("/api/conversations", { method: "DELETE" })).status, 200);
+    assert.equal(documents.size, 0);
+  } finally {
+    await new Promise<void>((resolve, reject) => cosmosServer.close((error) => error ? reject(error) : resolve()));
+    globalThis.fetch = savedFetch;
+    for (const key of keys) {
+      const value = previous.get(key);
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });
 
 test("Azure chat uses managed identity, avoids mock fallback, and compacts long context privately", async () => {
