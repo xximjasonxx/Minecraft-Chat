@@ -1,0 +1,46 @@
+{
+  "name": "minecraft-chat",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:api": "node --experimental-strip-types server/index.ts",
+    "dev:web": "vite --host 127.0.0.1 --port 5173",
+    "install:desktop": "npm run build && node scripts/install-desktop.mjs",
+    "build": "tsc --noEmit && vite build",
+    "electron:prepare": "npm run build && node scripts/build-electron.mjs && cargo build --locked --release --manifest-path native-host/Cargo.toml",
+    "electron:start": "npm run electron:prepare && electron .",
+    "electron:package:mac": "npm run electron:prepare && electron-builder --mac dir -c.mac.identity=null",
+    "electron:package:linux": "npm run electron:prepare && electron-builder --linux AppImage",
+    "start": "node --experimental-strip-types server/index.ts",
+    "test": "node --experimental-strip-types --test server/*.test.ts src/*.test.ts browser-extension/*.test.js scripts/*.test.mjs electron/*.test.cjs"
+  },
+  "dependencies": {
+    "@azure/msal-browser": "5.13.0",
+    "react": "19.2.7",
+    "react-dom": "19.2.7"
+  },
+  "devDependencies": {
+    "@types/node": "25.9.3",
+    "@types/react": "19.2.17",
+    "@types/react-dom": "19.2.3",
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.25.12",
+    "typescript": "6.0.3",
+    "vite": "6.4.3"
+  },
+  "build": {
+    "appId": "local.blocktalk.desktop",
+    "productName": "Blocktalk",
+    "directories": { "output": "release" },
+    "files": ["dist/**/*", "desktop-build/server.mjs", "electron/**/*.cjs", "!electron/*.test.cjs", "assets/blocktalk.png", "package.json"],
+    "extraResources": [
+      { "from": "native-host/target/release/blocktalk-minecraft-guardian", "to": "bin/blocktalk-minecraft-guardian" }
+    ],
+    "mac": { "category": "public.app-category.education", "icon": "assets/blocktalk.icns" },
+    "linux": { "category": "Education", "icon": "assets/blocktalk.png" }
+  }
+}

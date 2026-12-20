@@ -1,0 +1,17 @@
+{
+  "name": "Blocktalk — Minecraft chat",
+  "short_name": "Blocktalk",
+  "description": "A cozy, parent-guided Minecraft chat companion.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#111312",
+  "theme_color": "#111312",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

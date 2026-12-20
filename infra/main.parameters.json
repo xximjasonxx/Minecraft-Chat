@@ -1,0 +1,26 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "environmentName": { "value": "blocktalk-stg-6170" },
+    "location": { "value": "southcentralus" },
+    "sessionId": { "value": "6170c287-b1bd-4367-997e-c63685ad51c0" },
+    "deployedBy": { "value": "Jason Farrell" },
+    "createdAt": { "value": "2026-12-20T18:05:38Z" },
+    "appResourceGroupName": { "value": "rg-minecraft-chat-app" },
+    "sharedResourceGroupName": { "value": "rg-shared-services" },
+    "environmentResourceName": { "value": "cae-blocktalk-stg-6170" },
+    "containerAppName": { "value": "ca-blocktalk-stg-6170" },
+    "registryName": { "value": "crblocktalkstg6170" },
+    "registryPullIdentityName": { "value": "id-blocktalk-stg-6170" },
+    "vaultName": { "value": "kv-blocktalk-stg-6170" },
+    "workspaceName": { "value": "law-blocktalk-stg-6170" },
+    "applicationInsightsName": { "value": "appi-blocktalk-stg-6170" },
+    "cosmosAccountName": { "value": "cosmos-minecraft-cus-mx01" },
+    "cosmosDatabaseName": { "value": "minecraft-helper" },
+    "cosmosContainerName": { "value": "blocktalk-staging" },
+    "foundryAccountName": { "value": "foundry-shared-services" },
+    "foundryDeploymentName": { "value": "gpt-5.5-deployment" },
+    "foundryRoleName": { "value": "Blocktalk staging Foundry Chat Completions 6170" }
+  }
+}

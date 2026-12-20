@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Blocktalk Minecraft Companion",
+  "version": "0.1.0",
+  "description": "A parent-guided, read-only status bridge for the Blocktalk helper.",
+  "permissions": ["nativeMessaging"],
+  "content_scripts": [
+    {
+      "matches": ["http://127.0.0.1:5173/*"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+**
+!Dockerfile
+!package.json
+!server/
+!server/*.ts
+server/*.test.ts
+!dist/
+!dist/index.html
+!dist/icon.svg
+!dist/manifest.webmanifest
+!dist/sw.js
+!dist/assets/
+!dist/assets/index-*.js
+!dist/assets/index-*.css

@@ -1,0 +1,9 @@
+{
+  "name": "com.blocktalk.minecraft_guardian",
+  "description": "Blocktalk read-only Minecraft status helper",
+  "path": "/home/REPLACE_WITH_PARENT/.local/bin/blocktalk-minecraft-guardian",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://REPLACE_WITH_EXACT_SIGNED_EXTENSION_ID/"
+  ]
+}
