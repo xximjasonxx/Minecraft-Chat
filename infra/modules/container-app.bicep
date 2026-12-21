@@ -5,6 +5,7 @@ param environmentId string
 param pullIdentityId string
 param registryLoginServer string
 param rolloutStage 'bootstrap' | 'privateSmoke' | 'public'
+param revisionSuffix string = ''
 param image string
 param deviceSecretUri string
 param cosmosEndpoint string
@@ -12,6 +13,9 @@ param cosmosDatabase string
 param cosmosContainer string
 param foundryEndpoint string
 param foundryDeployment string
+param updateBlobEndpoint string
+param updateBlobContainer string
+param minimumSupportedClientVersion string
 
 var isPlaceholder = rolloutStage == 'bootstrap'
 var enablePublicIngress = rolloutStage == 'public'
@@ -37,6 +41,17 @@ var runtimeSettings = {
   COSMOS_CONTAINER: cosmosContainer
   FOUNDRY_ENDPOINT: foundryEndpoint
   FOUNDRY_DEPLOYMENT: foundryDeployment
+  ...(!empty(updateBlobEndpoint)
+    ? {
+        UPDATE_BLOB_ENDPOINT: updateBlobEndpoint
+        UPDATE_BLOB_CONTAINER: updateBlobContainer
+      }
+    : {})
+  ...(!empty(minimumSupportedClientVersion)
+    ? {
+        MIN_SUPPORTED_CLIENT_VERSION: minimumSupportedClientVersion
+      }
+    : {})
 }
 
 resource app 'Microsoft.App/containerApps@2026-07-01' = {
@@ -81,11 +96,18 @@ resource app 'Microsoft.App/containerApps@2026-07-01' = {
               allowInsecure: false
               targetPort: port
               transport: 'auto'
+              traffic: [
+                {
+                  latestRevision: true
+                  weight: 100
+                }
+              ]
             }
           }
         : {})
     }
     template: {
+      ...(!empty(revisionSuffix) ? { revisionSuffix: revisionSuffix } : {})
       containers: [
         {
           name: 'blocktalk'
@@ -104,10 +126,9 @@ resource app 'Microsoft.App/containerApps@2026-07-01' = {
             ? []
             : [
                 {
-                  type: 'Startup'
+                  type: 'Liveness'
                   httpGet: healthProbe
-                  periodSeconds: 2
-                  failureThreshold: 30
+                  periodSeconds: 10
                 }
                 {
                   type: 'Readiness'
@@ -115,9 +136,10 @@ resource app 'Microsoft.App/containerApps@2026-07-01' = {
                   periodSeconds: 5
                 }
                 {
-                  type: 'Liveness'
+                  type: 'Startup'
                   httpGet: healthProbe
-                  periodSeconds: 10
+                  periodSeconds: 2
+                  failureThreshold: 30
                 }
               ]
         }
@@ -125,6 +147,8 @@ resource app 'Microsoft.App/containerApps@2026-07-01' = {
       scale: {
         minReplicas: rolloutStage == 'privateSmoke' ? 1 : 0
         maxReplicas: 1
+        pollingInterval: 30
+        cooldownPeriod: 300
       }
     }
   }

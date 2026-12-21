@@ -1,6 +1,7 @@
 import { FormEvent, KeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { apiFetch, beginSignIn, initializeAuth, signOut } from "./auth";
 import { minecraftWriteTestPrompt } from "../server/types";
+import { isLocalDiagnosticPrompt } from "./local-diagnostic";
 import type { Conversation, ModProject, Role, SessionData } from "./types";
 
 type View = "chat" | "mods" | "settings";
@@ -72,6 +73,7 @@ function App() {
   const [companionStatus, setCompanionStatus] = useState("Not checked");
   const [fixtureProposal, setFixtureProposal] = useState<string | null>(null);
   const [fixtureResult, setFixtureResult] = useState("");
+  const [localDiagnosticResult, setLocalDiagnosticResult] = useState<{ conversationId: string | null; message: string } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -142,7 +144,7 @@ function App() {
     if (followLatest.current && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [active?.messages, fixtureProposal, fixtureResult]);
+  }, [active?.messages, fixtureProposal, fixtureResult, localDiagnosticResult]);
 
   useEffect(() => {
     const viewport = window.visualViewport;
@@ -241,11 +243,33 @@ function App() {
   async function sendMessage(text = draft) {
     const content = text.trim();
     if (!content || busy || deleting) return;
+    if (isLocalDiagnosticPrompt(content) && window.blocktalkDesktop) {
+      const conversationId = active?.id ?? null;
+      followLatest.current = true;
+      setDraft("");
+      setError("");
+      setLocalDiagnosticResult({ conversationId, message: "Waiting for local test confirmation." });
+      setBusy(true);
+      try {
+        const ran = await window.blocktalkDesktop.runLocalDiagnostic();
+        setLocalDiagnosticResult({ conversationId, message: ran
+          ? "Local command test succeeded: the read-only companion ran and responded. No Minecraft folder was used."
+          : "Local command test canceled." });
+      } catch (cause) {
+        setLocalDiagnosticResult(null);
+        setError(cause instanceof Error ? `Local command test failed: ${cause.message}` : "Local command test failed.");
+      } finally {
+        setBusy(false);
+        textareaRef.current?.focus({ preventScroll: true });
+      }
+      return;
+    }
     if (!requireBackend()) return;
     followLatest.current = true;
     setError("");
     setFixtureProposal(null);
     setFixtureResult("");
+    setLocalDiagnosticResult(null);
     setDraft("");
     setBusy(true);
     let targetConversationId = active?.id;
@@ -633,6 +657,7 @@ function App() {
                             {message.choices.map((choice) => <button key={choice} onClick={() => void sendMessage(choice)} disabled={busy}>{choice}<span>→</span></button>)}
                           </div>
                         )}
+                        {localDiagnosticResult && localDiagnosticResult.conversationId === (active?.id ?? null) && <p role="status">{localDiagnosticResult.message}</p>}
                       </div>
                     </article>
                   ))}

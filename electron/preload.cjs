@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("blocktalkDesktop", {
   getCompanionStatus: () => ipcRenderer.invoke("companion:status"),
+  runLocalDiagnostic: () => ipcRenderer.invoke("companion:local-diagnostic"),
   getMinecraftFolder: () => ipcRenderer.invoke("minecraft:folder"),
   chooseMinecraftFolder: () => ipcRenderer.invoke("minecraft:choose-folder"),
   runFixtureWrite: () => ipcRenderer.invoke("fixture:write"),

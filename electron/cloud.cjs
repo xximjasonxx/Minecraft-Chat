@@ -64,11 +64,12 @@ async function readLimited(response, limit) {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function checkBackend(origin, fetchImpl) {
+async function checkBackend(origin, fetchImpl, version) {
   let response;
   try {
     response = await fetchImpl(`${origin}/api/auth/config`, {
       method: "GET", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(15000),
+      headers: { "x-blocktalk-version": version },
     });
     if (!response.ok || response.redirected || (response.status >= 300 && response.status < 400)) throw new Error();
     const config = JSON.parse(await readLimited(response, 16 * 1024));
@@ -102,7 +103,7 @@ function childRequest(path, method, body) {
   return `${route}${url.search}`;
 }
 
-function createCloudStore({ safeStorage, platform, file, trustedOrigin, fetchImpl = fetch }) {
+function createCloudStore({ safeStorage, platform, file, trustedOrigin, version = "0.0.0", fetchImpl = fetch }) {
   function configuredOrigin() {
     if (!trustedOrigin) throw new Error("A verified backend origin must be configured before cloud access.");
     return validateOrigin(trustedOrigin);
@@ -141,7 +142,7 @@ function createCloudStore({ safeStorage, platform, file, trustedOrigin, fetchImp
     const origin = configuredOrigin();
     const secret = validateSecret(secretValue);
     await requireEncryption(safeStorage, platform);
-    await checkBackend(origin, fetchImpl);
+    await checkBackend(origin, fetchImpl, version);
     try {
       const probe = await request({ origin, secret }, "/api/bootstrap", "GET");
       if (probe.status !== 200) throw new Error();
@@ -175,7 +176,7 @@ function createCloudStore({ safeStorage, platform, file, trustedOrigin, fetchImp
     try {
       response = await fetchImpl(`${credentials.origin}${route}`, {
         method, body, redirect: "error", cache: "no-store", signal: AbortSignal.timeout(90000),
-        headers: { Accept: "application/json, text/event-stream", "Content-Type": "application/json", Authorization: `Bearer ${credentials.secret}` },
+        headers: { Accept: "application/json, text/event-stream", "Content-Type": "application/json", Authorization: `Bearer ${credentials.secret}`, "x-blocktalk-version": version },
       });
       if (response.redirected || (response.status >= 300 && response.status < 400)) throw new Error();
       text = await readLimited(response, MAX_RESPONSE_BYTES);
@@ -195,7 +196,32 @@ function createCloudStore({ safeStorage, platform, file, trustedOrigin, fetchImp
     return { status: response.status, body: text, contentType: contentType.startsWith("text/event-stream") ? "text/event-stream" : "application/json" };
   }
 
-  return { load, enroll, request, checkBackend: (origin) => checkBackend(origin, fetchImpl) };
+  async function updateRequest(credentials, artifact) {
+    requireTrustedOrigin(validateOrigin(credentials.origin));
+    validateSecret(credentials.secret);
+    if (artifact !== undefined && (typeof artifact !== "string"
+      || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.AppImage$/.test(artifact) || artifact.includes(".."))) {
+      throw new Error("Invalid update artifact filename.");
+    }
+    const route = artifact === undefined ? "manifest" : `artifacts/${artifact}`;
+    let response;
+    try {
+      response = await fetchImpl(`${credentials.origin}/api/updates/linux/stable/${route}`, {
+        method: "GET", redirect: "error", cache: "no-store",
+        signal: AbortSignal.timeout(artifact === undefined ? 15000 : 300000),
+        headers: { Authorization: `Bearer ${credentials.secret}`, "x-blocktalk-version": version },
+      });
+      if (!response.ok || response.redirected) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error();
+      }
+    } catch {
+      throw new Error("The update request failed or was redirected.");
+    }
+    return response;
+  }
+
+  return { load, enroll, request, updateRequest, checkBackend: (origin) => checkBackend(origin, fetchImpl, version) };
 }
 
 module.exports = { createCloudStore, validateOrigin, validateSecret, requireEncryption, childRequest };
