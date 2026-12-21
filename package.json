@@ -35,6 +35,8 @@
   "build": {
     "appId": "local.blocktalk.desktop",
     "productName": "Blocktalk",
+    "beforePack": "./scripts/electron-before-pack.cjs",
+    "afterPack": "./scripts/electron-after-pack.cjs",
     "directories": { "output": "release" },
     "files": ["dist/**/*", "desktop-build/server.mjs", "electron/**/*.cjs", "!electron/*.test.cjs", "assets/blocktalk.png", "package.json"],
     "extraResources": [

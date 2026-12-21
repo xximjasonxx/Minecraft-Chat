@@ -50,7 +50,7 @@ test("key-only setup uses the pinned backend and stores the enrolled key encrypt
       : { mode: "azure", user: { role: "child" } }));
   };
   const file = join(dir, "enrollment");
-  const store = createCloudStore({ safeStorage: storage, platform: "linux", file, trustedOrigin: "https://example.test", fetchImpl });
+  const store = createCloudStore({ safeStorage: storage, platform: "linux", file, trustedOrigin: "https://example.test", version: "1.2.3", fetchImpl });
   const token = secret();
   try {
     assert.equal(await store.load(), null);
@@ -60,9 +60,10 @@ test("key-only setup uses the pinned backend and stores the enrolled key encrypt
     assert.deepEqual(JSON.parse(cleartext), { origin: "https://example.test", secret: token });
     assert.equal(calls[0].url, "https://example.test/api/auth/config");
     assert.equal(calls[0].options.redirect, "error");
-    assert.equal(calls[0].options.headers, undefined);
+    assert.equal(calls[0].options.headers["x-blocktalk-version"], "1.2.3");
     assert.equal(calls[1].url, "https://example.test/api/bootstrap");
     assert.equal(calls[1].options.headers.Authorization, `Bearer ${token}`);
+    assert.equal(calls[1].options.headers["x-blocktalk-version"], "1.2.3");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -137,4 +138,37 @@ test("enrollment and requests reject unverified backend origins before sending t
   const unconfigured = createCloudStore({ safeStorage: {}, platform: "darwin", file: "unused", fetchImpl });
   await assert.rejects(unconfigured.enroll(credentials.secret), /verified backend origin/);
   assert.equal(calls, 0);
+});
+
+test("update requests use only fixed authenticated routes, version headers, and no redirects", async () => {
+  const calls = [];
+  const token = secret();
+  const credentials = { origin: "https://example.test", secret: token };
+  const store = createCloudStore({
+    safeStorage: {}, platform: "linux", file: "unused", trustedOrigin: credentials.origin, version: "2.3.4",
+    fetchImpl: async (url, options) => {
+      calls.push({ url, options });
+      return new Response("ok");
+    },
+  });
+  await store.updateRequest(credentials);
+  await store.updateRequest(credentials, "Blocktalk-2.3.5.AppImage");
+  assert.equal(calls[0].url, "https://example.test/api/updates/linux/stable/manifest");
+  assert.equal(calls[1].url, "https://example.test/api/updates/linux/stable/artifacts/Blocktalk-2.3.5.AppImage");
+  for (const { options } of calls) {
+    assert.equal(options.headers.Authorization, `Bearer ${token}`);
+    assert.equal(options.headers["x-blocktalk-version"], "2.3.4");
+    assert.equal(options.redirect, "error");
+    assert.ok(options.signal);
+  }
+  for (const filename of ["../bad.AppImage", "a%2fb.AppImage", "a/b.AppImage", "https://evil.test/a.AppImage"]) {
+    await assert.rejects(store.updateRequest(credentials, filename));
+  }
+  await assert.rejects(store.updateRequest({ ...credentials, origin: "https://evil.test" }));
+  assert.equal(calls.length, 2);
+  const redirect = createCloudStore({
+    safeStorage: {}, platform: "linux", file: "unused", trustedOrigin: credentials.origin,
+    fetchImpl: async () => new Response(null, { status: 302 }),
+  });
+  await assert.rejects(redirect.updateRequest(credentials), /redirected/);
 });

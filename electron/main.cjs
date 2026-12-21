@@ -5,7 +5,11 @@ const { pathToFileURL } = require("node:url");
 const { getCompanionStatus } = require("./companion.cjs");
 const { createMinecraftFolderStore } = require("./minecraft-folder.cjs");
 const { createCloudStore } = require("./cloud.cjs");
+const { createLinuxUpdater } = require("./linux-updater.cjs");
+const { createUpdateController } = require("./update-controller.cjs");
+const { getTrustedOrigin } = require("./trusted-origin.cjs");
 const { proposedFixtureWrite, runFixtureWrite } = require("./fixture.cjs");
+const { createLocalDiagnostic } = require("./local-diagnostic.cjs");
 
 let server;
 let window;
@@ -18,7 +22,17 @@ let fixtureProposed = false;
 let latestChatRequest = null;
 let fixtureRunning = false;
 let selectingMinecraftFolder = false;
-const trustedOrigin = process.env.BLOCKTALK_TRUSTED_BACKEND_ORIGIN ?? "";
+let trustedOrigin;
+let packagedConfigError;
+try {
+  trustedOrigin = getTrustedOrigin({
+    isPackaged: app.isPackaged, platform: process.platform, resourcesPath: process.resourcesPath,
+    environmentOrigin: process.env.BLOCKTALK_TRUSTED_BACKEND_ORIGIN,
+  });
+} catch (error) {
+  trustedOrigin = "";
+  packagedConfigError = error;
+}
 const cloudAccessBusy = "A cloud access change is already in progress. Wait for it to finish, then try again.";
 
 function isMainRequest(event) {
@@ -38,8 +52,8 @@ async function loadCloud() {
   try {
     const credentials = await cloudStore.load();
     if (credentials) {
-      await cloudStore.checkBackend(credentials.origin);
       cloudCredentials = credentials;
+      await cloudStore.checkBackend(credentials.origin);
     }
   } catch (error) {
     cloudError = error instanceof Error ? error.message : "Cloud setup could not be loaded.";
@@ -47,6 +61,7 @@ async function loadCloud() {
 }
 
 async function start() {
+  if (packagedConfigError) throw packagedConfigError;
   process.env.APP_MODE = "local-mock";
   process.env.NODE_ENV = "development";
   delete process.env.LOCAL_DEMO_PARENT_TOKEN;
@@ -59,9 +74,20 @@ async function start() {
   const minecraftFolder = createMinecraftFolderStore(join(app.getPath("userData"), "minecraft-folder.json"));
   cloudStore = createCloudStore({
     safeStorage, platform: process.platform, file: cloudFile,
-    trustedOrigin,
+    trustedOrigin, version: app.getVersion(),
   });
   await loadCloud();
+  const updater = app.isPackaged && process.platform === "linux" && process.env.APPIMAGE
+    ? createLinuxUpdater({
+      cloudStore, publicKeyPath: join(process.resourcesPath, "blocktalk-update-public-key.pem"),
+      appImage: process.env.APPIMAGE, version: app.getVersion(),
+    })
+    : null;
+  const checkForUpdates = updater && createUpdateController({
+    app, dialog, updater, getCloudState: () => ({ credentials: cloudCredentials, error: cloudError }),
+    appImage: process.env.APPIMAGE, args: process.argv.slice(1),
+  });
+  if (checkForUpdates && await checkForUpdates(true)) return;
   const { createAppServer } = await import(pathToFileURL(join(root, "desktop-build", "server.mjs")).href);
   server = createAppServer({
     authConfig: { mode: "local-mock" },
@@ -112,12 +138,28 @@ async function start() {
   window.once("ready-to-show", () => window.show());
   window.on("closed", () => { window = null; });
 
+  const companionExecutable = () => app.isPackaged
+    ? join(process.resourcesPath, "bin", "blocktalk-minecraft-guardian")
+    : join(root, "native-host", "target", "release", "blocktalk-minecraft-guardian");
+  const runLocalDiagnostic = createLocalDiagnostic({
+    confirm: async () => {
+      const answer = await dialog.showMessageBox(window, {
+        type: "question", buttons: ["Cancel", "Run test"], defaultId: 0, cancelId: 0,
+        message: "Run the local command test?",
+        detail: "Blocktalk will launch its read-only companion and check its response. This does not install mods or access your Minecraft folder.",
+      });
+      return answer.response === 1;
+    },
+    run: () => getCompanionStatus(companionExecutable()),
+  });
+
   ipcMain.handle("companion:status", async (event) => {
     if (!isMainRequest(event)) throw new Error("Invalid companion request.");
-    const helper = app.isPackaged
-      ? join(process.resourcesPath, "bin", "blocktalk-minecraft-guardian")
-      : join(root, "native-host", "target", "release", "blocktalk-minecraft-guardian");
-    return getCompanionStatus(helper);
+    return getCompanionStatus(companionExecutable());
+  });
+  ipcMain.handle("companion:local-diagnostic", async (event) => {
+    if (!isMainRequest(event)) throw new Error("Invalid companion request.");
+    return runLocalDiagnostic();
   });
   ipcMain.handle("minecraft:folder", async (event) => {
     if (!isMainRequest(event)) throw new Error("Invalid Minecraft folder request.");
@@ -210,8 +252,10 @@ async function start() {
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     ...(process.platform === "darwin" ? [{ role: "appMenu" }] : []),
     { label: "Blocktalk", submenu: [
+      ...(updater ? [{ label: "Check for Updates…", click: () => { void checkForUpdates(false); } }] : []),
       { role: "quit" },
     ] },
+    ...(process.platform === "darwin" ? [{ role: "editMenu" }] : []),
   ]));
   await window.loadURL(origin);
 }

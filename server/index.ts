@@ -5,11 +5,13 @@ import { extname, resolve, sep } from "node:path";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { authenticate, getAuthConfig } from "./auth.ts";
+import { checkClientVersion } from "./client-version.ts";
 import { managedIdentityToken } from "./identity.ts";
 import { isSupportedLoader, isSupportedVersion, liveModSearchEnabled, prepareModRequest, searchMods } from "./mods.ts";
 import { CosmosStore, LocalStore } from "./store.ts";
 import { minecraftWriteTestPrompt } from "./types.ts";
 import type { AuthContext, Conversation, Message, ModRequest, ParentSettings, Profile, Store } from "./types.ts";
+import { serveUpdate, type UpdateDependencies } from "./updates.ts";
 
 const JSON_LIMIT = 12 * 1024;
 const FOUNDRY_STREAM_LIMIT = 128 * 1024;
@@ -34,6 +36,7 @@ interface ServerOptions {
   assetsDirectory?: string;
   desktopInstanceId?: string;
   desktopAccessToken?: string;
+  updateDependencies?: UpdateDependencies;
 }
 
 interface AssistantTurn {
@@ -576,6 +579,25 @@ export function createAppServer(options: ServerOptions = {}): Server {
         if (!user) {
           sendJson(response, 401, { error: "Sign in with your family account to continue." });
           return;
+        }
+
+        if (url.pathname.startsWith("/api/updates/")) {
+          if ((request.url ?? "").split("?", 1)[0] !== url.pathname) {
+            sendJson(response, 404, { error: "That Blocktalk API route was not found." });
+            return;
+          }
+          await serveUpdate(url.pathname, request.method, response, options.updateDependencies);
+          return;
+        }
+
+        if (mode === "azure") {
+          const version = checkClientVersion(process.env.MIN_SUPPORTED_CLIENT_VERSION, request.headers["x-blocktalk-version"]);
+          if (version !== "allowed") {
+            sendJson(response, version === "update" ? 426 : 503, {
+              error: version === "update" ? "Update Blocktalk to continue." : "Client version policy is unavailable.",
+            });
+            return;
+          }
         }
 
         if (request.method === "GET" && url.pathname === "/api/bootstrap") {

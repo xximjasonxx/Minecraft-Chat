@@ -22,6 +22,8 @@ param sharedResourceGroupName string
 
 param environmentResourceName string
 param containerAppName string
+@description('Explicit Container App revision suffix. Use a new unique suffix whenever the revision template changes.')
+param appRevisionSuffix string = ''
 param registryName string
 param registryPullIdentityName string
 @allowed(['kv-blocktalk-stg-6170'])
@@ -58,6 +60,18 @@ param deviceSecretReady bool = false
 @description('Optional operator object ID for temporary Secrets Officer at the verified staging vault only. After seeding, remove the exact returned role assignment; clearing this parameter does not revoke it.')
 param deployerObjectId string = ''
 
+@description('Opt in to provisioning the private update container. Disabling later does not delete resources or revoke role assignments in incremental deployments.')
+param enableUpdateStorage bool = false
+@description('Globally unique new Storage account name; required when update storage is enabled.')
+param updateStorageAccountName string = ''
+param updateBlobContainerName string = 'app-versions'
+@description('Optional object ID of the GitHub OIDC service principal, not its application/client ID. Clearing it does not revoke an existing assignment.')
+param updatePublisherPrincipalId string = ''
+@description('Opt in separately after the app supports update delivery and Blob Data Reader access is effective.')
+param configureUpdateAppSettings bool = false
+@description('Optional minimum client version. Leave empty until updater-enabled clients are installed; enabling it rejects clients without a version header.')
+param minimumSupportedClientVersion string = ''
+
 var tags = {
   'app-onboard-skill': 'true'
   'app-onboard-session-id': sessionId
@@ -85,6 +99,23 @@ var grantDeviceSecret = !vaultPurgeProtectionVerified && (deviceSecretReady || !
 var temporaryOperator = empty(deployerObjectId) || (isPlaceholder && vaultPurgeProtectionVerified && !deviceSecretReady)
   ? deployerObjectId
   : fail('A temporary operator is allowed only in bootstrap, after purge protection verification and before secret-ready.')
+
+var updateStorageName = enableUpdateStorage
+  ? (empty(updateStorageAccountName) ? fail('updateStorageAccountName is required when update storage is enabled.') : updateStorageAccountName)
+  : updateStorageAccountName
+var minimumVersionParts = split(minimumSupportedClientVersion, '.')
+var minimumVersionValid = length(minimumSupportedClientVersion) <= 128 && length(minimumVersionParts) == 3 && empty(filter(
+  minimumVersionParts,
+  part => empty(part) || (length(part) > 1 && startsWith(part, '0')) || !empty(filter(
+    range(0, length(part)),
+    i => !contains('0123456789', substring(part, i, 1))
+  ))
+))
+var updateSettingsEnabled = configureUpdateAppSettings
+  ? (enableUpdateStorage && (empty(minimumSupportedClientVersion) || minimumVersionValid)
+      ? true
+      : fail('Update app settings require update storage and an optional canonical numeric minimumSupportedClientVersion.'))
+  : false
 
 resource appGroup 'Microsoft.Resources/resourceGroups@2025-04-01' existing = {
   name: appResourceGroupName
@@ -172,6 +203,16 @@ module cosmos './modules/cosmos-container.bicep' = {
   }
 }
 
+module updateStorage './modules/update-storage.bicep' = if (enableUpdateStorage) {
+  scope: appGroup
+  params: {
+    name: updateStorageName
+    containerName: updateBlobContainerName
+    location: location
+    tags: tags
+  }
+}
+
 var desiredImage = isPlaceholder
   ? (empty(approvedDigest) ? 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest' : approvedDigest)
   : '${registry.outputs.loginServer}/blocktalk@${approvedDigest}'
@@ -197,6 +238,7 @@ module app './modules/container-app.bicep' = {
     pullIdentityId: pullIdentity.outputs.id
     registryLoginServer: registry.outputs.loginServer
     rolloutStage: rolloutStage
+    revisionSuffix: appRevisionSuffix
     image: isPublic ? publicIngressCheck!.outputs.approvedImage : desiredImage
     deviceSecretUri: grantDeviceSecret && !isPlaceholder
       ? (vault.properties.?enablePurgeProtection == true && vault.properties.?enableRbacAuthorization == true
@@ -208,6 +250,19 @@ module app './modules/container-app.bicep' = {
     cosmosContainer: cosmos.outputs.containerName
     foundryEndpoint: 'https://${foundryAccountName}.services.ai.azure.com/openai/v1'
     foundryDeployment: foundryDeploymentName
+    updateBlobEndpoint: updateSettingsEnabled ? updateStorage!.outputs.blobEndpoint : ''
+    updateBlobContainer: updateSettingsEnabled ? updateBlobContainerName : ''
+    minimumSupportedClientVersion: updateSettingsEnabled ? minimumSupportedClientVersion : ''
+  }
+}
+
+module updateRoles './modules/update-storage-roles.bicep' = if (enableUpdateStorage) {
+  scope: appGroup
+  params: {
+    accountName: updateStorageName
+    containerName: updateStorage!.outputs.containerName
+    appPrincipalId: app.outputs.principalId
+    publisherPrincipalId: updatePublisherPrincipalId
   }
 }
 
@@ -247,3 +302,5 @@ output publicFqdn string? = app.outputs.?publicFqdn
 output registryLoginServer string = registry.outputs.loginServer
 output stagingVaultId string = vault.id
 output temporarySecretsOfficerAssignmentId string? = empty(deployerObjectId) ? null : vaultRoles!.outputs.?temporarySecretsOfficerAssignmentId
+output updateBlobEndpoint string? = enableUpdateStorage ? updateStorage!.outputs.blobEndpoint : null
+output updateBlobContainerName string? = enableUpdateStorage ? updateStorage!.outputs.containerName : null

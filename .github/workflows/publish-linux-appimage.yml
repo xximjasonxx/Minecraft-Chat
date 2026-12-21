@@ -1,0 +1,83 @@
+name: Publish Linux AppImage
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: linux-appimage-stable
+      cancel-in-progress: false
+    env:
+      AZURE_STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
+      AZURE_STORAGE_CONTAINER: ${{ vars.AZURE_STORAGE_CONTAINER }}
+      UPDATE_MINIMUM_VERSION: ${{ vars.UPDATE_MINIMUM_VERSION }}
+      BLOCKTALK_TRUSTED_BACKEND_ORIGIN: ${{ vars.BLOCKTALK_TRUSTED_BACKEND_ORIGIN }}
+    steps:
+      - name: Check publication opt-in and cloud configuration
+        id: gate
+        env:
+          ENABLE_PUBLISH: ${{ vars.ENABLE_LINUX_APPIMAGE_PUBLISH }}
+          CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+        run: |
+          node -e 'const fs = require("node:fs"); const e = process.env; const ready = e.ENABLE_PUBLISH === "true" && ["CLIENT_ID", "TENANT_ID", "AZURE_STORAGE_ACCOUNT", "AZURE_STORAGE_CONTAINER", "UPDATE_MINIMUM_VERSION", "BLOCKTALK_TRUSTED_BACKEND_ORIGIN"].every(k => !!e[k]); fs.appendFileSync(e.GITHUB_OUTPUT, `ready=${ready}\n`); if (!ready) console.log("Publication disabled or cloud configuration incomplete; skipping.");'
+
+      - name: Checkout
+        if: steps.gate.outputs.ready == 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        if: steps.gate.outputs.ready == 'true'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Validate signing keys and prepare build public key
+        id: release
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          BLOCKTALK_UPDATE_PRIVATE_KEY: ${{ secrets.BLOCKTALK_UPDATE_PRIVATE_KEY }}
+          BLOCKTALK_UPDATE_PUBLIC_KEY: ${{ vars.BLOCKTALK_UPDATE_PUBLIC_KEY }}
+          BLOCKTALK_UPDATE_PUBLIC_KEY_FILE: ${{ runner.temp }}/blocktalk-update-public.pem
+        run: node scripts/publish-linux-update.mjs prepare
+
+      - name: Build versioned AppImage
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          # Minor advances on each run; retries keep the version but use a new artifact name.
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          ARTIFACT_FILENAME: ${{ steps.release.outputs.artifact }}
+          BLOCKTALK_UPDATE_PUBLIC_KEY_FILE: ${{ runner.temp }}/blocktalk-update-public.pem
+        run: |
+          npm ci
+          npm run electron:prepare
+          npx --no-install electron-builder --linux AppImage "-c.extraMetadata.version=$RELEASE_VERSION" "-c.artifactName=$ARTIFACT_FILENAME"
+
+      - name: Azure OIDC login
+        if: steps.gate.outputs.ready == 'true'
+        uses: azure/login@8216e11d8cd9b42fe925c852af8e76311ff067ac # v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Sign and publish
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          BLOCKTALK_UPDATE_PRIVATE_KEY: ${{ secrets.BLOCKTALK_UPDATE_PRIVATE_KEY }}
+          BLOCKTALK_UPDATE_PUBLIC_KEY: ${{ vars.BLOCKTALK_UPDATE_PUBLIC_KEY }}
+          BLOCKTALK_UPDATE_PUBLIC_KEY_FILE: ${{ runner.temp }}/blocktalk-update-public.pem
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          ARTIFACT_FILENAME: ${{ steps.release.outputs.artifact }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/publish-linux-update.mjs publish

@@ -1,4 +1,4 @@
-export async function managedIdentityToken(resource: string): Promise<string> {
+export async function managedIdentityToken(resource: string, options: { systemAssigned?: boolean } = {}): Promise<string> {
   const endpoint = process.env.IDENTITY_ENDPOINT;
   const identityHeader = process.env.IDENTITY_HEADER;
   if (!endpoint || !identityHeader) throw new Error("Azure Container Apps managed identity is unavailable.");
@@ -8,7 +8,8 @@ export async function managedIdentityToken(resource: string): Promise<string> {
   }
   url.searchParams.set("api-version", "2019-08-01");
   url.searchParams.set("resource", resource);
-  if (process.env.AZURE_CLIENT_ID) url.searchParams.set("client_id", process.env.AZURE_CLIENT_ID);
+  if (options.systemAssigned) url.searchParams.delete("client_id");
+  if (!options.systemAssigned && process.env.AZURE_CLIENT_ID) url.searchParams.set("client_id", process.env.AZURE_CLIENT_ID);
   const response = await fetch(url, {
     headers: { "X-IDENTITY-HEADER": identityHeader },
     redirect: "error",
