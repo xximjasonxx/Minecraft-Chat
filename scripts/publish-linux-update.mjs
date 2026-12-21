@@ -4,6 +4,7 @@ import { createReadStream } from "node:fs";
 import { appendFile, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDesktopReleaseInput } from "./desktop-release-inputs.mjs";
 
 const manifestPath = "stable/linux/manifest.json";
 const semverPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
@@ -54,17 +55,23 @@ export function compareVersions(left, right) {
   return 0;
 }
 
-export function keysFromEnv(env) {
-  if (!env.BLOCKTALK_UPDATE_PRIVATE_KEY || !env.BLOCKTALK_UPDATE_PUBLIC_KEY) {
-    throw new Error("Both Ed25519 signing keys are required for publishing.");
-  }
+export function publicKeyFromEnv(env) {
   if (typeof env.BLOCKTALK_UPDATE_PUBLIC_KEY !== "string" || env.BLOCKTALK_UPDATE_PUBLIC_KEY.length > 16384
       || !/^-----BEGIN PUBLIC KEY-----\r?\n/.test(env.BLOCKTALK_UPDATE_PUBLIC_KEY)) {
     throw new Error("Update public key must be an SPKI PEM public key.");
   }
-  const privateKey = createPrivateKey(env.BLOCKTALK_UPDATE_PRIVATE_KEY);
   const publicKey = createPublicKey(env.BLOCKTALK_UPDATE_PUBLIC_KEY);
-  if (privateKey.asymmetricKeyType !== "ed25519" || publicKey.asymmetricKeyType !== "ed25519") {
+  if (publicKey.asymmetricKeyType !== "ed25519") throw new Error("Update public key must be Ed25519.");
+  return publicKey;
+}
+
+export function keysFromEnv(env) {
+  if (!env.BLOCKTALK_UPDATE_PRIVATE_KEY || !env.BLOCKTALK_UPDATE_PUBLIC_KEY) {
+    throw new Error("Both Ed25519 signing keys are required for publishing.");
+  }
+  const publicKey = publicKeyFromEnv(env);
+  const privateKey = createPrivateKey(env.BLOCKTALK_UPDATE_PRIVATE_KEY);
+  if (privateKey.asymmetricKeyType !== "ed25519") {
     throw new Error("Update signing keys must be Ed25519.");
   }
   const derived = createPublicKey(privateKey).export({ type: "spki", format: "der" });
@@ -122,8 +129,8 @@ export async function publish({ store, payload, privateKey, publicKey, artifactP
       await store.putHistory(previous.version, previous.artifact, current.bytes);
     }
     if (!uploaded) {
-      await store.putArtifact(`stable/linux/${payload.version}/artifacts/${payload.artifact}`, artifactPath, payload.size);
-      await store.putArtifact(`stable/linux/artifacts/${payload.artifact}`, artifactPath, payload.size);
+      await store.putArtifact(`stable/linux/${payload.version}/artifacts/${payload.artifact}`, artifactPath, payload.size, payload.sha256);
+      await store.putArtifact(`stable/linux/artifacts/${payload.artifact}`, artifactPath, payload.size, payload.sha256);
       await store.putHistory(payload.version, payload.artifact, envelope);
       uploaded = true;
     }
@@ -158,7 +165,7 @@ export function blobStore(account, container, token) {
       if (!etag) throw new Error("Manifest response lacks an ETag.");
       return { bytes: Buffer.from(await response.arrayBuffer()), etag };
     },
-    async putArtifact(path, file, size) {
+    async putArtifact(path, file, size, expectedHash) {
       const response = await request(path, {
         method: "PUT",
         headers: {
@@ -170,7 +177,21 @@ export function blobStore(account, container, token) {
         body: createReadStream(file),
         duplex: "half",
       });
-      if (!response.ok) throw new Error(`Immutable artifact upload failed: HTTP ${response.status}.`);
+      if (response.ok) return;
+      if (response.status !== 412 && response.status !== 409) throw new Error(`Immutable artifact upload failed: HTTP ${response.status}.`);
+      if (!Number.isSafeInteger(size) || size <= 0 || !/^[a-f0-9]{64}$/.test(expectedHash || "")) {
+        throw new Error("Cannot verify existing artifact without its expected size and hash.");
+      }
+      const existing = await request(path);
+      if (!existing.ok || !existing.body) throw new Error(`Existing artifact read failed: HTTP ${existing.status}.`);
+      const hash = createHash("sha256");
+      let actualSize = 0;
+      for await (const chunk of existing.body) {
+        actualSize += chunk.length;
+        if (actualSize > size) throw new Error("Immutable artifact conflicts with the build.");
+        hash.update(chunk);
+      }
+      if (actualSize !== size || hash.digest("hex") !== expectedHash) throw new Error("Immutable artifact conflicts with the build.");
     },
     async putHistory(version, artifact, bytes) {
       compareVersions(version, version);
@@ -215,21 +236,70 @@ export function blobStore(account, container, token) {
   };
 }
 
+export async function hasCurrentDesktopInputs(repository, sha, token, fetchImpl = fetch) {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repository || "") || !/^[a-f0-9]{40}$/.test(sha || "") || !token) {
+    throw new Error("Missing or invalid GitHub run identity.");
+  }
+  const get = async (path) => {
+    const response = await fetchImpl(`https://api.github.com/repos/${repository}/${path}`, {
+      redirect: "error", signal: AbortSignal.timeout(30 * 1000),
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": "blocktalk-linux-publisher" },
+    });
+    if (!response.ok) throw new Error(`Could not verify main release inputs: HTTP ${response.status}.`);
+    return response.json();
+  };
+  const main = (await get("git/ref/heads/main")).object?.sha;
+  if (!/^[a-f0-9]{40}$/.test(main || "")) throw new Error("GitHub returned an invalid main commit.");
+  if (main === sha) return true;
+  const comparison = await get(`compare/${sha}...${main}`);
+  if (!["ahead", "identical", "behind", "diverged"].includes(comparison.status)) {
+    throw new Error("GitHub returned an invalid comparison status.");
+  }
+  if (comparison.status !== "ahead" && comparison.status !== "identical") return false;
+  const [builtTree, mainTree] = await Promise.all([get(`git/trees/${sha}?recursive=1`), get(`git/trees/${main}?recursive=1`)]);
+  function inputs(tree) {
+    if (tree.truncated !== false || !Array.isArray(tree.tree)) throw new Error("GitHub returned an incomplete source tree.");
+    const result = new Map();
+    for (const entry of tree.tree) {
+      if (typeof entry.path !== "string" || !["blob", "tree", "commit"].includes(entry.type)
+          || typeof entry.sha !== "string" || typeof entry.mode !== "string") {
+        throw new Error("GitHub returned an invalid source tree entry.");
+      }
+      if (entry.type !== "tree" && isDesktopReleaseInput(entry.path)) result.set(entry.path, `${entry.mode}:${entry.sha}`);
+    }
+    return result;
+  }
+  const built = inputs(builtTree);
+  const latest = inputs(mainTree);
+  return built.size === latest.size && [...built].every(([path, value]) => latest.get(path) === value);
+}
+
 async function main() {
   const env = process.env;
-  const keys = keysFromEnv(env);
+  if (process.argv[2] === "check") {
+    if (!await hasCurrentDesktopInputs(env.GITHUB_REPOSITORY, env.GITHUB_SHA, env.GITHUB_TOKEN)) {
+      throw new Error("Main no longer matches the built desktop inputs.");
+    }
+    return;
+  }
+  const publicKey = publicKeyFromEnv(env);
   validateBackendOrigin(env.BLOCKTALK_TRUSTED_BACKEND_ORIGIN);
   if (!env.BLOCKTALK_UPDATE_PUBLIC_KEY_FILE) throw new Error("Public key file path is required.");
-  const { version, artifact: expectedArtifact } = releaseFromRun(env.GITHUB_RUN_NUMBER, env.GITHUB_RUN_ATTEMPT);
+  if (process.argv[2] === "publish" && !env.BUILD_RUN_ATTEMPT) throw new Error("Successful build attempt is required.");
+  releaseFromRun(env.GITHUB_RUN_NUMBER, env.GITHUB_RUN_ATTEMPT);
+  const buildAttempt = env.BUILD_RUN_ATTEMPT || env.GITHUB_RUN_ATTEMPT;
+  const { version, artifact: expectedArtifact } = releaseFromRun(env.GITHUB_RUN_NUMBER, buildAttempt);
+  if (BigInt(buildAttempt) > BigInt(env.GITHUB_RUN_ATTEMPT)) throw new Error("Build attempt exceeds the current run attempt.");
   const minimumVersion = env.UPDATE_MINIMUM_VERSION;
   if (compareVersions(version, minimumVersion) < 0) throw new Error("Minimum version exceeds release version.");
   if (process.argv[2] === "prepare") {
     if (!env.GITHUB_OUTPUT) throw new Error("GitHub step output path is required.");
-    await writeFile(env.BLOCKTALK_UPDATE_PUBLIC_KEY_FILE, keys.publicKey.export({ type: "spki", format: "pem" }), { mode: 0o600 });
-    await appendFile(env.GITHUB_OUTPUT, `version=${version}\nartifact=${expectedArtifact}\n`);
+    await writeFile(env.BLOCKTALK_UPDATE_PUBLIC_KEY_FILE, publicKey.export({ type: "spki", format: "pem" }), { mode: 0o600 });
+    await appendFile(env.GITHUB_OUTPUT, `version=${version}\nartifact=${expectedArtifact}\nattempt=${buildAttempt}\n`);
     return;
   }
   if (process.argv[2] !== "publish") throw new Error("Expected prepare or publish.");
+  const keys = keysFromEnv(env);
   if (env.RELEASE_VERSION !== version) throw new Error("Build version does not match the GitHub run version.");
   if (env.ARTIFACT_FILENAME !== expectedArtifact) throw new Error("Build artifact does not match the GitHub run attempt.");
   const buildKey = createPublicKey(await readFile(env.BLOCKTALK_UPDATE_PUBLIC_KEY_FILE));
@@ -248,23 +318,20 @@ async function main() {
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(artifactPath)) hash.update(chunk);
   const payload = { version, channel: "stable", platform: "linux", artifact, size: info.size, sha256: hash.digest("hex"), minimumVersion };
-  const token = execFileSync("az", ["account", "get-access-token", "--resource", "https://storage.azure.com/", "--query", "accessToken", "--output", "tsv"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const azureEnv = { ...env };
+  delete azureEnv.BLOCKTALK_UPDATE_PRIVATE_KEY;
+  delete azureEnv.GITHUB_TOKEN;
+  const token = execFileSync("az", ["account", "get-access-token", "--resource", "https://storage.azure.com/", "--query", "accessToken", "--output", "tsv"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: azureEnv }).trim();
   if (!token) throw new Error("Azure CLI did not return a Storage token.");
-  if (!/^[\w.-]+\/[\w.-]+$/.test(env.GITHUB_REPOSITORY || "") || !/^[a-f0-9]{40}$/.test(env.GITHUB_SHA || "") || !env.GITHUB_TOKEN) {
-    throw new Error("Missing or invalid GitHub run identity.");
-  }
-  const isCurrent = async () => {
-    const response = await fetch(`https://api.github.com/repos/${env.GITHUB_REPOSITORY}/git/ref/heads/main`, {
-      redirect: "error",
-      signal: AbortSignal.timeout(30 * 1000),
-      headers: { authorization: `Bearer ${env.GITHUB_TOKEN}`, accept: "application/vnd.github+json", "user-agent": "blocktalk-linux-publisher" },
-    });
-    if (!response.ok) throw new Error(`Could not verify main branch: HTTP ${response.status}.`);
-    const ref = await response.json();
-    return ref.object?.sha === env.GITHUB_SHA;
-  };
+  const isCurrent = () => hasCurrentDesktopInputs(env.GITHUB_REPOSITORY, env.GITHUB_SHA, env.GITHUB_TOKEN);
   const result = await publish({ store: blobStore(env.AZURE_STORAGE_ACCOUNT, env.AZURE_STORAGE_CONTAINER, token), payload, ...keys, artifactPath, isCurrent });
-  console.log(result === "published" ? `Published ${version}.` : `Skipped stale version ${version}.`);
+  if (result === "published") {
+    console.log(`Published ${version}.`);
+  } else {
+    const message = `Skipped release ${version}; main changed its desktop inputs or this version or a newer version is already published.`;
+    console.log(`::warning::${message}`);
+    if (env.GITHUB_STEP_SUMMARY) await appendFile(env.GITHUB_STEP_SUMMARY, `${message}\n`);
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

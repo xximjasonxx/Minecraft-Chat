@@ -1,0 +1,110 @@
+name: Deploy infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Preview only or deploy after the protected environment approval
+        type: choice
+        required: true
+        default: preview
+        options: [preview, deploy]
+      image_digest:
+        description: Current approved Container App image digest (sha256 followed by 64 lowercase hex digits)
+        type: string
+        required: true
+      revision_suffix:
+        description: Approved Container App revision suffix
+        type: string
+        required: true
+      confirmation:
+        description: Type DEPLOY to authorize an apply; leave empty for preview
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blocktalk-infrastructure
+  cancel-in-progress: false
+
+env:
+  INFRA_IMAGE_DIGEST: ${{ inputs.image_digest }}
+  INFRA_REVISION_SUFFIX: ${{ inputs.revision_suffix }}
+  INFRA_ACTION: ${{ inputs.action }}
+  INFRA_CONFIRMATION: ${{ inputs.confirmation }}
+
+jobs:
+  preview:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    environment: blocktalk-infrastructure-preview
+    timeout-minutes: 30
+    steps:
+      - name: Checkout requested main revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Validate infrastructure and workflow guards
+        run: |
+          node --test scripts/deploy-infrastructure.test.mjs scripts/workflow-routing.test.mjs
+          az bicep build --file infra/main.bicep --stdout > /dev/null
+
+      - name: Azure OIDC login
+        uses: azure/login@8216e11d8cd9b42fe925c852af8e76311ff067ac # v2
+        with:
+          client-id: ${{ secrets.AZURE_INFRA_PREVIEW_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Preview infrastructure changes
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: node scripts/deploy-infrastructure.mjs preview
+
+  apply:
+    if: github.ref == 'refs/heads/main' && inputs.action == 'deploy' && inputs.confirmation == 'DEPLOY'
+    needs: preview
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    environment: blocktalk-infrastructure
+    timeout-minutes: 60
+    steps:
+      - name: Checkout requested main revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Azure OIDC login
+        uses: azure/login@8216e11d8cd9b42fe925c852af8e76311ff067ac # v2
+        with:
+          client-id: ${{ secrets.AZURE_INFRA_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Apply approved infrastructure changes
+        env:
+          ENABLE_INFRA_DEPLOYMENT: ${{ vars.ENABLE_INFRA_DEPLOYMENT }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: node scripts/deploy-infrastructure.mjs apply
