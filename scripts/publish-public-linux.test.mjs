@@ -36,6 +36,24 @@ function harness(initialPrivate, initialPublic = null) {
   return { privateStore, publicStore, events, publish, setPrivate: (bytes) => { latest = bytes; }, getIndex: () => index };
 }
 
+test("the download page displays the signed release and independent verification guidance", () => {
+  const signed = envelope("1.2.0", 3);
+  const page = renderPage(signed, keys.publicKey).toString();
+  const artifact = "Blocktalk-1.2.0-attempt-3.AppImage";
+  assert.ok(page.startsWith(`<!doctype html>\n<!-- signed-release:${signed.toString("base64")} -->\n`));
+  assert.match(page, /Version 1\.2\.0/);
+  assert.match(page, /Linux x86-64 AppImage/);
+  assert.ok(page.includes(`href="releases/${artifact}"`));
+  assert.ok(page.includes(`href="releases/${artifact}.manifest.json"`));
+  assert.ok(page.includes(`sha256sum ${artifact}`));
+  assert.ok(page.includes(`chmod +x ${artifact}`));
+  assert.ok(page.includes("a".repeat(64)));
+  assert.ok(page.includes(createHash("sha256").update(keys.publicKey.export({ type: "spki", format: "der" })).digest("hex")));
+  assert.match(page, /12 bytes/);
+  assert.match(page, /independent proof of authenticity/);
+  assert.match(page, /separate trusted channel/);
+});
+
 test("publishes the authenticated artifact before the page and handles an empty feed", async () => {
   const h = harness(null);
   await assert.rejects(h.publish(), /missing/);
@@ -70,10 +88,10 @@ test("repairs an altered page only after authenticating its release metadata", a
   const originalGet = h.publicStore.getIndex;
   h.publicStore.getIndex = async () => {
     const index = await originalGet();
-    return { ...index, bytes: Buffer.from(index.bytes.toString().replace("Download Blocktalk for Linux", "Modified")) };
+    return { ...index, bytes: Buffer.from(index.bytes.toString().replace("Download Blocktalk <span>for Linux.</span>", "Modified")) };
   };
   assert.equal(await h.publish(), "published");
-  assert.match(h.getIndex().bytes.toString(), /Download Blocktalk for Linux/);
+  assert.match(h.getIndex().bytes.toString(), /Download Blocktalk <span>for Linux\.<\/span>/);
 });
 
 test("private release changes and conditional-write conflicts retry safely", async () => {
