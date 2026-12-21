@@ -5,6 +5,7 @@ import { managedIdentityToken } from "./identity.ts";
 
 const MANIFEST_LIMIT = 256 * 1024;
 const ARTIFACT_NAME = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,190}\.AppImage$/;
+const RELEASE_ARTIFACT = /^Blocktalk-((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))-attempt-[1-9]\d*\.AppImage$/;
 const STORAGE_RESOURCE = "https://storage.azure.com/";
 
 export interface UpdateDependencies {
@@ -60,9 +61,15 @@ export async function serveUpdate(
   response: ServerResponse,
   dependencies: UpdateDependencies = { token: (resource) => managedIdentityToken(resource, { systemAssigned: true }), fetch },
 ): Promise<void> {
-  const manifest = pathname === "/api/updates/linux/stable/manifest";
+  const latest = pathname === "/api/updates/linux/stable/manifest";
   const prefix = "/api/updates/linux/stable/artifacts/";
   const filename = pathname.startsWith(prefix) ? pathname.slice(prefix.length) : "";
+  const historyPrefix = "/api/updates/linux/stable/history/";
+  const historyName = pathname.startsWith(historyPrefix) && pathname.endsWith(".json")
+    ? pathname.slice(historyPrefix.length, -".json".length) : "";
+  const historyVersion = ARTIFACT_NAME.test(historyName) ? RELEASE_ARTIFACT.exec(historyName)?.[1] : undefined;
+  const history = !!historyVersion && historyVersion.length <= 128;
+  const manifest = latest || history;
   if (method !== "GET" || (!manifest && !ARTIFACT_NAME.test(filename))) {
     response.writeHead(404, { "Cache-Control": "no-store" }).end();
     return;
@@ -74,7 +81,7 @@ export async function serveUpdate(
   let upstream: Response | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
-    const url = blobUrl(manifest ? "manifest.json" : `artifacts/${filename}`);
+    const url = blobUrl(latest ? "manifest.json" : history ? `${historyVersion}/manifest-${historyName}.json` : `artifacts/${filename}`);
     const token = await dependencies.token(STORAGE_RESOURCE);
     controller.signal.throwIfAborted();
     timeout = setTimeout(() => controller.abort(), 15_000);
