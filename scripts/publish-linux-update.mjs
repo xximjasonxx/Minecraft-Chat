@@ -141,6 +141,7 @@ export function blobStore(account, container, token) {
   const request = (path, options = {}) => fetch(base + path.split("/").map(encodeURIComponent).join("/"), {
     ...options,
     redirect: "error",
+    signal: AbortSignal.timeout(30 * 60 * 1000),
     headers: {
       authorization: `Bearer ${token}`,
       "x-ms-version": "2026-10-06",
@@ -255,6 +256,7 @@ async function main() {
   const isCurrent = async () => {
     const response = await fetch(`https://api.github.com/repos/${env.GITHUB_REPOSITORY}/git/ref/heads/main`, {
       redirect: "error",
+      signal: AbortSignal.timeout(30 * 1000),
       headers: { authorization: `Bearer ${env.GITHUB_TOKEN}`, accept: "application/vnd.github+json", "user-agent": "blocktalk-linux-publisher" },
     });
     if (!response.ok) throw new Error(`Could not verify main branch: HTTP ${response.status}.`);
