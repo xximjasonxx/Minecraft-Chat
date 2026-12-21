@@ -1,0 +1,80 @@
+name: Publish public website
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-public-website.yml'
+      - 'scripts/publish-public-linux.mjs'
+      - 'scripts/publish-linux-update.mjs'
+      - 'scripts/desktop-release-inputs.mjs'
+  workflow_run:
+    workflows: ['Publish Linux AppImage']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    environment: blocktalk-public-website
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: linux-public-website
+      cancel-in-progress: false
+    timeout-minutes: 70
+    env:
+      AZURE_STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
+      AZURE_STORAGE_CONTAINER: ${{ vars.AZURE_STORAGE_CONTAINER }}
+      BLOCKTALK_UPDATE_PUBLIC_KEY: ${{ vars.BLOCKTALK_UPDATE_PUBLIC_KEY }}
+      ENABLE_PUBLISH: ${{ vars.ENABLE_LINUX_APPIMAGE_PUBLISH }}
+    steps:
+      - name: Check publication configuration
+        id: gate
+        env:
+          WEBSITE_CLIENT_ID: ${{ secrets.AZURE_WEBSITE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+        run: |
+          node -e 'const fs = require("node:fs"); const e = process.env; if (e.ENABLE_PUBLISH !== "true") { fs.appendFileSync(e.GITHUB_OUTPUT, "ready=false\n"); console.log("Publication disabled; skipping."); } else { for (const key of ["AZURE_STORAGE_ACCOUNT", "AZURE_STORAGE_CONTAINER", "BLOCKTALK_UPDATE_PUBLIC_KEY", "WEBSITE_CLIENT_ID", "AZURE_TENANT_ID"]) if (!e[key]) throw new Error(`Missing ${key}.`); fs.appendFileSync(e.GITHUB_OUTPUT, "ready=true\n"); }'
+
+      - name: Checkout current main
+        if: steps.gate.outputs.ready == 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Set up Node
+        if: steps.gate.outputs.ready == 'true'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Test release and website publishers
+        if: steps.gate.outputs.ready == 'true'
+        run: node --test scripts/publish-linux-update.test.mjs scripts/publish-public-linux.test.mjs scripts/workflow-routing.test.mjs
+
+      - name: Azure OIDC login
+        if: steps.gate.outputs.ready == 'true'
+        uses: azure/login@8216e11d8cd9b42fe925c852af8e76311ff067ac # v2
+        with:
+          client-id: ${{ secrets.AZURE_WEBSITE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Reconcile public website from signed private release
+        if: steps.gate.outputs.ready == 'true'
+        timeout-minutes: 60
+        run: node scripts/publish-public-linux.mjs

@@ -8,13 +8,36 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import updater from "../electron/linux-updater.cjs";
 import {
-  blobStore, compareVersions, keysFromEnv, publish, readManifest, releaseFromRun, signedEnvelope, validateBackendOrigin,
+  blobStore, compareVersions, hasCurrentDesktopInputs, keysFromEnv, publish, readManifest, releaseFromRun, signedEnvelope, validateBackendOrigin,
 } from "./publish-linux-update.mjs";
 
 const keys = generateKeyPairSync("ed25519");
 const payload = (version, attempt = "1") => ({
   version, channel: "stable", platform: "linux", artifact: `Blocktalk-${version}-attempt-${attempt}.AppImage`,
   size: 12, sha256: "a".repeat(64), minimumVersion: "0.1.0",
+});
+
+test("release eligibility requires unchanged desktop inputs and an ancestor of main", async () => {
+  const sha = "a".repeat(40);
+  const head = "b".repeat(40);
+  const entry = (path, hash) => ({ path, sha: hash, mode: "100644", type: "blob" });
+  const built = [entry("src/App.tsx", "old"), entry("infra/main.bicep", "one")];
+  const get = ({ status = "ahead", latest = built, truncated = false } = {}) => async (url) => {
+    if (url.endsWith("/git/ref/heads/main")) return Response.json({ object: { sha: head } });
+    if (url.includes("/compare/")) return Response.json({ status });
+    if (url.includes(`/git/trees/${sha}?`)) return Response.json({ tree: built, truncated: false });
+    if (url.includes(`/git/trees/${head}?`)) return Response.json({ tree: latest, truncated });
+    throw new Error(`Unexpected ${url}`);
+  };
+  assert.equal(await hasCurrentDesktopInputs("owner/repo", sha, "token", get({ latest: [entry("src/App.tsx", "old"), entry("infra/main.bicep", "two")] })), true);
+  assert.equal(await hasCurrentDesktopInputs("owner/repo", sha, "token", get({ latest: [entry("src/App.tsx", "reverted")] })), false);
+  assert.equal(await hasCurrentDesktopInputs("owner/repo", sha, "token", get({ latest: [...built, entry("server/.hidden.ts", "new")] })), false);
+  assert.equal(await hasCurrentDesktopInputs("owner/repo", sha, "token", get({ latest: [] })), false);
+  assert.equal(await hasCurrentDesktopInputs("owner/repo", sha, "token", get({ status: "diverged" })), false);
+  assert.equal(await hasCurrentDesktopInputs("owner/repo", sha, "token", get({ status: "behind" })), false);
+  await assert.rejects(hasCurrentDesktopInputs("owner/repo", sha, "token", get({ truncated: true })), /incomplete/);
+  await assert.rejects(hasCurrentDesktopInputs("owner/repo", sha, "token", get({ status: "unknown" })), /invalid comparison/);
+  await assert.rejects(hasCurrentDesktopInputs("owner/repo", sha, "token", async () => new Response(null, { status: 404 })), /HTTP 404/);
 });
 
 test("envelope signs exactly the decoded payload bytes", () => {
@@ -49,19 +72,23 @@ test("validates Ed25519 key pairs and canonical trusted origins", () => {
   }
 });
 
-test("prepare and publish fail before upload when either signing key is absent", () => {
+test("prepare needs only the public key; publishing still requires the private key", () => {
+  const dir = mkdtempSync(join(tmpdir(), "blocktalk-release-test-"));
   const script = fileURLToPath(new URL("./publish-linux-update.mjs", import.meta.url));
-  const privateKey = keys.privateKey.export({ format: "pem", type: "pkcs8" });
-  const publicKey = keys.publicKey.export({ format: "pem", type: "spki" });
-  for (const command of ["prepare", "publish"]) {
-    for (const env of [
-      { BLOCKTALK_UPDATE_PUBLIC_KEY: publicKey },
-      { BLOCKTALK_UPDATE_PRIVATE_KEY: privateKey },
-    ]) {
-      const result = spawnSync(process.execPath, [script, command], { encoding: "utf8", env });
-      assert.equal(result.status, 1);
-      assert.match(result.stderr, /Both Ed25519 signing keys are required/);
-    }
+  try {
+    const env = {
+      BLOCKTALK_UPDATE_PUBLIC_KEY: keys.publicKey.export({ format: "pem", type: "spki" }),
+      BLOCKTALK_UPDATE_PUBLIC_KEY_FILE: join(dir, "public.pem"), BLOCKTALK_TRUSTED_BACKEND_ORIGIN: "https://backend.example",
+      GITHUB_OUTPUT: join(dir, "output"), GITHUB_RUN_NUMBER: "3", GITHUB_RUN_ATTEMPT: "1", BUILD_RUN_ATTEMPT: "1",
+      UPDATE_MINIMUM_VERSION: "0.1.0",
+    };
+    const prepare = spawnSync(process.execPath, [script, "prepare"], { encoding: "utf8", env });
+    assert.equal(prepare.status, 0, prepare.stderr);
+    const publish = spawnSync(process.execPath, [script, "publish"], { encoding: "utf8", env });
+    assert.equal(publish.status, 1);
+    assert.match(publish.stderr, /Both Ed25519 signing keys are required/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -96,13 +123,14 @@ test("prepared build version must match the publisher's run version", () => {
       GITHUB_OUTPUT: output,
       GITHUB_RUN_NUMBER: "11",
       GITHUB_RUN_ATTEMPT: "3",
+      BUILD_RUN_ATTEMPT: "3",
       UPDATE_MINIMUM_VERSION: "0.1.0",
     };
     writeFileSync(output, "");
     const prepare = spawnSync(process.execPath, [script, "prepare"], { cwd: dir, env, encoding: "utf8" });
     assert.equal(prepare.status, 0, prepare.stderr);
     const result = readFileSync(output, "utf8");
-    assert.equal(result, "version=1.10.0\nartifact=Blocktalk-1.10.0-attempt-3.AppImage\n");
+    assert.equal(result, "version=1.10.0\nartifact=Blocktalk-1.10.0-attempt-3.AppImage\nattempt=3\n");
     const outputs = Object.fromEntries(result.trim().split("\n").map((line) => line.split("=")));
     const version = outputs.version;
     const metadata = readManifest(signedEnvelope(payload(version, "3"), keys.privateKey), keys.publicKey);
@@ -126,11 +154,42 @@ test("prepared build version must match the publisher's run version", () => {
     });
     assert.equal(matching.status, 1);
     assert.match(matching.stderr, /ENOENT.*release/);
+    const differentKey = join(dir, "different-public.pem");
+    writeFileSync(differentKey, generateKeyPairSync("ed25519").publicKey.export({ format: "pem", type: "spki" }));
+    const rotated = spawnSync(process.execPath, [script, "publish"], {
+      cwd: dir, env: { ...env, RELEASE_VERSION: version, ARTIFACT_FILENAME: outputs.artifact, BLOCKTALK_UPDATE_PUBLIC_KEY_FILE: differentKey }, encoding: "utf8",
+    });
+    assert.equal(rotated.status, 1);
+    assert.match(rotated.stderr, /Build public key does not match/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
+test("a publisher retry can use the prior successful build attempt but not a future attempt", () => {
+  const dir = mkdtempSync(join(tmpdir(), "blocktalk-release-test-"));
+  try {
+    const script = fileURLToPath(new URL("./publish-linux-update.mjs", import.meta.url));
+    const publicKey = keys.publicKey.export({ format: "pem", type: "spki" });
+    const keyFile = join(dir, "public.pem");
+    writeFileSync(keyFile, publicKey);
+    const env = {
+      BLOCKTALK_UPDATE_PRIVATE_KEY: keys.privateKey.export({ format: "pem", type: "pkcs8" }),
+      BLOCKTALK_UPDATE_PUBLIC_KEY: publicKey, BLOCKTALK_UPDATE_PUBLIC_KEY_FILE: keyFile,
+      BLOCKTALK_TRUSTED_BACKEND_ORIGIN: "https://backend.example", GITHUB_RUN_NUMBER: "3", GITHUB_RUN_ATTEMPT: "2",
+      BUILD_RUN_ATTEMPT: "1", UPDATE_MINIMUM_VERSION: "0.1.0", RELEASE_VERSION: "1.2.0",
+      ARTIFACT_FILENAME: "Blocktalk-1.2.0-attempt-1.AppImage",
+    };
+    const retry = spawnSync(process.execPath, [script, "publish"], { cwd: dir, env, encoding: "utf8" });
+    assert.equal(retry.status, 1);
+    assert.match(retry.stderr, /ENOENT.*release/);
+    const future = spawnSync(process.execPath, [script, "publish"], { cwd: dir, env: { ...env, BUILD_RUN_ATTEMPT: "3" }, encoding: "utf8" });
+    assert.equal(future.status, 1);
+    assert.match(future.stderr, /Build attempt exceeds/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 test("uploads the artifact before publishing the initial manifest", async () => {
   const events = [];
   const store = {
@@ -410,7 +469,35 @@ test("history writes are create-only and accept only byte-identical retries", as
   }
 });
 
-test("empty Blob feed publishes a version folder and retains the old updater artifact path", async () => {
+test("immutable artifact retries accept only a byte-identical existing blob", async () => {
+  const originalFetch = globalThis.fetch;
+  const dir = mkdtempSync(join(tmpdir(), "blocktalk-artifact-test-"));
+  const file = join(dir, "app.AppImage");
+  const bytes = Buffer.from("sample AppImage");
+  const hash = createHash("sha256").update(bytes).digest("hex");
+  let existing = bytes;
+  writeFileSync(file, bytes);
+  globalThis.fetch = async (_url, options) => {
+    if (options.method === "PUT") {
+      for await (const _chunk of options.body) { /* Consume the attempted upload. */ }
+      return new Response(null, { status: 412 });
+    }
+    return new Response(existing);
+  };
+  try {
+    const store = blobStore("examplestorage", "updates", "test-token");
+    await store.putArtifact("stable/linux/1.2.0/artifacts/app.AppImage", file, bytes.length, hash);
+    existing = Buffer.from("different data!");
+    await assert.rejects(store.putArtifact("stable/linux/1.2.0/artifacts/app.AppImage", file, bytes.length, hash), /conflicts/);
+    existing = Buffer.concat([bytes, bytes]);
+    await assert.rejects(store.putArtifact("stable/linux/1.2.0/artifacts/app.AppImage", file, bytes.length, hash), /conflicts/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("empty Blob feed safely retries partial uploads before promoting the manifest", async () => {
   const originalFetch = globalThis.fetch;
   const dir = mkdtempSync(join(tmpdir(), "blocktalk-blob-test-"));
   const data = Buffer.from("sample AppImage");
@@ -418,6 +505,7 @@ test("empty Blob feed publishes a version folder and retains the old updater art
   writeFileSync(file, data);
   const blobs = new Map();
   let generation = 0;
+  let failPromotion = true;
   globalThis.fetch = async (url, options) => {
     const path = new URL(url).pathname.replace("/updates/", "");
     const existing = blobs.get(path);
@@ -425,6 +513,10 @@ test("empty Blob feed publishes a version folder and retains the old updater art
       return existing
         ? new Response(existing.bytes, { headers: { etag: existing.etag } })
         : new Response(null, { status: 404, headers: { "x-ms-error-code": "BlobNotFound" } });
+    }
+    if (path === "stable/linux/manifest.json" && failPromotion) {
+      failPromotion = false;
+      return new Response(null, { status: 503 });
     }
     if ((options.headers["if-none-match"] === "*" && existing)
         || (options.headers["if-match"] && options.headers["if-match"] !== existing?.etag)) {
@@ -447,6 +539,10 @@ test("empty Blob feed publishes a version folder and retains the old updater art
   try {
     const store = blobStore("examplestorage", "updates", "test-token");
     const release = { ...payload("1.2.0"), size: data.length, sha256: createHash("sha256").update(data).digest("hex") };
+    await assert.rejects(publish({ store, payload: release, ...keys, artifactPath: file }), /HTTP 503/);
+    assert.equal(blobs.has("stable/linux/manifest.json"), false);
+    assert.ok(blobs.has(`stable/linux/1.2.0/artifacts/${release.artifact}`));
+    assert.ok(blobs.has(`stable/linux/1.2.0/manifest-${release.artifact}.json`));
     assert.equal(await publish({ store, payload: release, ...keys, artifactPath: file }), "published");
     const artifact = release.artifact;
     assert.deepEqual(blobs.get(`stable/linux/1.2.0/artifacts/${artifact}`).bytes, data);
@@ -489,7 +585,7 @@ test("blob requests use bearer auth and conditional manifest writes", async () =
     assert.equal(requests[2].options.headers["if-none-match"], "*");
     await store.putArtifact("stable/linux/artifacts/test.AppImage", fileURLToPath(import.meta.url), 1);
     assert.equal(requests[3].options.headers["if-none-match"], "*");
-    await assert.rejects(store.putArtifact("stable/linux/artifacts/conflict.AppImage", fileURLToPath(import.meta.url), 1), /HTTP 412/);
+    await assert.rejects(store.putArtifact("stable/linux/artifacts/conflict.AppImage", fileURLToPath(import.meta.url), 1), /expected size and hash/);
     for (const request of requests) assert.equal(request.options.headers["x-ms-version"], "2026-10-06");
   } finally {
     globalThis.fetch = originalFetch;
