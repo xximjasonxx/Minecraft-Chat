@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 
 const manifestPath = "stable/linux/manifest.json";
 const semverPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const artifactPattern = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,190}\.AppImage$/;
 
 export function releaseFromRun(runNumber, runAttempt) {
   const positiveInteger = (value) => {
@@ -97,20 +98,33 @@ export function readManifest(bytes, publicKey) {
     throw new Error("Existing manifest has an unexpected channel or platform.");
   }
   compareVersions(parsed.version, parsed.version);
+  if (typeof parsed.artifact !== "string" || !artifactPattern.test(parsed.artifact)) {
+    throw new Error("Existing manifest has an invalid artifact name.");
+  }
   return parsed;
 }
 
 export async function publish({ store, payload, privateKey, publicKey, artifactPath, isCurrent = async () => true }) {
+  compareVersions(payload.version, payload.version);
+  if (typeof payload.artifact !== "string" || !artifactPattern.test(payload.artifact)
+      || !payload.artifact.startsWith(`Blocktalk-${payload.version}-attempt-`)
+      || !/^[1-9]\d*\.AppImage$/.test(payload.artifact.slice(`Blocktalk-${payload.version}-attempt-`.length))) {
+    throw new Error("Artifact does not match the release version and attempt.");
+  }
   const envelope = signedEnvelope(payload, privateKey);
   let uploaded = false;
   for (let attempt = 0; attempt < 10; attempt++) {
     if (!await isCurrent()) return "stale";
     const current = await store.getManifest();
-    if (current && compareVersions(payload.version, readManifest(current.bytes, publicKey).version) <= 0) {
-      return "stale";
+    if (current) {
+      const previous = readManifest(current.bytes, publicKey);
+      if (compareVersions(payload.version, previous.version) <= 0) return "stale";
+      await store.putHistory(previous.version, previous.artifact, current.bytes);
     }
     if (!uploaded) {
+      await store.putArtifact(`stable/linux/${payload.version}/artifacts/${payload.artifact}`, artifactPath, payload.size);
       await store.putArtifact(`stable/linux/artifacts/${payload.artifact}`, artifactPath, payload.size);
+      await store.putHistory(payload.version, payload.artifact, envelope);
       uploaded = true;
     }
     if (!await isCurrent()) return "stale";
@@ -156,6 +170,30 @@ export function blobStore(account, container, token) {
         duplex: "half",
       });
       if (!response.ok) throw new Error(`Immutable artifact upload failed: HTTP ${response.status}.`);
+    },
+    async putHistory(version, artifact, bytes) {
+      compareVersions(version, version);
+      if (!artifactPattern.test(artifact)) throw new Error("Invalid history artifact name.");
+      const path = `stable/linux/${version}/manifest-${artifact}.json`;
+      const response = await request(path, {
+        method: "PUT",
+        headers: {
+          "x-ms-blob-type": "BlockBlob",
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "content-length": String(bytes.length),
+          "if-none-match": "*",
+        },
+        body: bytes,
+      });
+      if (response.ok) return;
+      if (response.status !== 412 && response.status !== 409) {
+        throw new Error(`History write failed: HTTP ${response.status}.`);
+      }
+      const existing = await request(path);
+      if (!existing.ok) throw new Error(`History read failed: HTTP ${existing.status}.`);
+      const saved = Buffer.from(await existing.arrayBuffer());
+      if (!saved.equals(bytes)) throw new Error("Immutable history conflicts with the signed manifest.");
     },
     async putManifest(bytes, etag) {
       const response = await request(manifestPath, {

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { generateKeyPairSync, sign, verify } from "node:crypto";
+import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -136,6 +136,10 @@ test("uploads the artifact before publishing the initial manifest", async () => 
   const store = {
     async getManifest() { events.push("get"); return null; },
     async putArtifact(path) { events.push(path); },
+    async putHistory(version, artifact, bytes) {
+      events.push(`${version}/manifest-${artifact}.json`);
+      assert.deepEqual(readManifest(bytes, keys.publicKey), payload("1.0.0"));
+    },
     async putManifest(bytes, etag) {
       events.push("manifest");
       assert.equal(etag, undefined);
@@ -144,11 +148,12 @@ test("uploads the artifact before publishing the initial manifest", async () => 
     },
   };
   assert.equal(await publish({ store, payload: payload("1.0.0"), ...keys }), "published");
-  assert.deepEqual(events, ["get", "stable/linux/artifacts/Blocktalk-1.0.0-attempt-1.AppImage", "manifest"]);
+  assert.deepEqual(events, ["get", "stable/linux/1.0.0/artifacts/Blocktalk-1.0.0-attempt-1.AppImage", "stable/linux/artifacts/Blocktalk-1.0.0-attempt-1.AppImage", "1.0.0/manifest-Blocktalk-1.0.0-attempt-1.AppImage.json", "manifest"]);
 });
 
 test("a retry after artifact upload uses a new immutable blob at the same version", async () => {
   const blobs = new Set();
+  const history = new Map();
   let manifest = null;
   let failWrite = true;
   const store = {
@@ -156,6 +161,11 @@ test("a retry after artifact upload uses a new immutable blob at the same versio
     async putArtifact(path) {
       assert.equal(blobs.has(path), false, "must never overwrite an artifact");
       blobs.add(path);
+    },
+    async putHistory(version, artifact, bytes) {
+      const path = `${version}/manifest-${artifact}.json`;
+      assert.equal(history.has(path), false, "must never overwrite a signed manifest");
+      history.set(path, bytes);
     },
     async putManifest(bytes, etag) {
       assert.equal(etag, undefined);
@@ -170,10 +180,34 @@ test("a retry after artifact upload uses a new immutable blob at the same versio
   await assert.rejects(publish({ store, payload: payload("1.2.0", "1"), ...keys }), /simulated/);
   assert.equal(manifest, null);
   assert.equal(await publish({ store, payload: payload("1.2.0", "2"), ...keys }), "published");
-  assert.equal(blobs.size, 2);
+  assert.equal(blobs.size, 4);
+  assert.deepEqual([...history.keys()], [
+    "1.2.0/manifest-Blocktalk-1.2.0-attempt-1.AppImage.json",
+    "1.2.0/manifest-Blocktalk-1.2.0-attempt-2.AppImage.json",
+  ]);
+  assert.deepEqual([...history.values()].map((bytes) => readManifest(bytes, keys.publicKey).artifact),
+    [payload("1.2.0", "1").artifact, payload("1.2.0", "2").artifact]);
   assert.deepEqual(readManifest(manifest.bytes, keys.publicKey), payload("1.2.0", "2"));
   assert.equal(await publish({ store, payload: payload("1.2.0", "3"), ...keys }), "stale");
-  assert.equal(blobs.size, 2, "a published version must not be replaced by a retry");
+  assert.equal(blobs.size, 4, "a published version must not be replaced by a retry");
+});
+
+test("failure to upload the compatibility copy prevents a latest manifest", async () => {
+  const paths = [];
+  const store = {
+    async getManifest() { return null; },
+    async putArtifact(path) {
+      paths.push(path);
+      if (path.startsWith("stable/linux/artifacts/")) throw new Error("compatibility upload failed");
+    },
+    async putHistory() { assert.fail("must not archive an incomplete candidate"); },
+    async putManifest() { assert.fail("must not promote an incomplete candidate"); },
+  };
+  await assert.rejects(publish({ store, payload: payload("1.2.0"), ...keys }), /compatibility upload failed/);
+  assert.deepEqual(paths, [
+    "stable/linux/1.2.0/artifacts/Blocktalk-1.2.0-attempt-1.AppImage",
+    "stable/linux/artifacts/Blocktalk-1.2.0-attempt-1.AppImage",
+  ]);
 });
 
 test("concurrent attempts cannot replace a manifest at the same version", async () => {
@@ -184,6 +218,7 @@ test("concurrent attempts cannot replace a manifest at the same version", async 
       return ++reads === 1 ? null : { bytes: signedEnvelope(payload("1.2.0", "1"), keys.privateKey), etag: '"winner"' };
     },
     async putArtifact() {},
+    async putHistory() {},
     async putManifest() { writes++; return false; },
   };
   assert.equal(await publish({ store, payload: payload("1.2.0", "2"), ...keys }), "stale");
@@ -195,6 +230,7 @@ test("missing signing material fails before any storage access", async () => {
   const store = {
     async getManifest() { assert.fail("must not access storage"); },
     async putArtifact() { assert.fail("must not upload"); },
+    async putHistory() { assert.fail("must not write history"); },
     async putManifest() { assert.fail("must not publish"); },
   };
   await assert.rejects(publish({ store, payload: payload("1.2.0"), publicKey: keys.publicKey }));
@@ -210,23 +246,29 @@ test("a concurrent newer release wins after a conditional-write conflict", async
       return reads === 1 ? null : { bytes: signedEnvelope(payload("1.9.0"), keys.privateKey), etag: '"new"' };
     },
     async putArtifact() { artifacts++; },
+    async putHistory() {},
     async putManifest() { writes++; return false; },
   };
   assert.equal(await publish({ store, payload: payload("1.8.0", "2"), ...keys }), "stale");
-  assert.deepEqual({ reads, artifacts, writes }, { reads: 2, artifacts: 1, writes: 1 });
+  assert.deepEqual({ reads, artifacts, writes }, { reads: 2, artifacts: 2, writes: 1 });
 });
 
 test("a newer version can advance only from a verified older manifest", async () => {
   const previous = signedEnvelope(payload("1.8.0"), keys.privateKey);
   let writes = 0;
+  const history = [];
   const store = {
     async getManifest() { return { bytes: previous, etag: '"old"' }; },
     async putArtifact() {},
+    async putHistory(version, artifact, bytes) { history.push({ version, artifact, bytes }); },
     async putManifest(bytes, etag) { writes++; assert.equal(etag, '"old"'); return true; },
   };
   assert.equal(await publish({ store, payload: payload("1.9.0"), ...keys }), "published");
   assert.equal(await publish({ store, payload: payload("1.7.99"), ...keys }), "stale");
   assert.equal(writes, 1);
+  assert.deepEqual(history.map(({ artifact }) => artifact), [payload("1.8.0").artifact, payload("1.9.0").artifact]);
+  assert.deepEqual(history.map(({ version }) => version), ["1.8.0", "1.9.0"]);
+  assert.deepEqual(history[0].bytes, previous);
   const wrongKey = generateKeyPairSync("ed25519");
   await assert.rejects(publish({ store, payload: payload("1.9.0"), ...wrongKey }), /signature/);
 });
@@ -236,9 +278,188 @@ test("branch advancing during upload prevents the manifest write", async () => {
   const store = {
     async getManifest() { return null; },
     async putArtifact() {},
+    async putHistory() {},
     async putManifest() { assert.fail("must not publish"); },
   };
   assert.equal(await publish({ store, payload: payload("1.8.0"), ...keys, isCurrent: async () => ++checks === 1 }), "stale");
+});
+
+test("history failure prevents latest promotion and newer races preserve the old latest", async () => {
+  const old = signedEnvelope(payload("1.8.0"), keys.privateKey);
+  const candidate = payload("1.9.0");
+  let latestWrites = 0;
+  const store = {
+    async getManifest() { return { bytes: old, etag: '"old"' }; },
+    async putArtifact() {},
+    async putHistory(_version, artifact) {
+      if (artifact === candidate.artifact) throw new Error("history unavailable");
+    },
+    async putManifest() { latestWrites++; return true; },
+  };
+  await assert.rejects(publish({ store, payload: candidate, ...keys }), /history unavailable/);
+  assert.equal(latestWrites, 0);
+});
+
+test("failure to archive the previous 1.1.0 release prevents artifact upload and promotion", async () => {
+  const previous = signedEnvelope(payload("1.1.0"), keys.privateKey);
+  const events = [];
+  const store = {
+    async getManifest() { return { bytes: previous, etag: '"1"' }; },
+    async putHistory(version, artifact, bytes) {
+      assert.equal(version, "1.1.0");
+      events.push(artifact);
+      assert.deepEqual(bytes, previous);
+      throw new Error("previous history conflict");
+    },
+    async putArtifact() { assert.fail("artifact must not be uploaded"); },
+    async putManifest() { assert.fail("latest must not be promoted"); },
+  };
+  await assert.rejects(publish({ store, payload: payload("1.2.0"), ...keys }), /previous history conflict/);
+  assert.deepEqual(events, [payload("1.1.0").artifact]);
+});
+
+test("concurrent releases archive 1.1.0 before conditional promotion and keep the newer latest", { timeout: 3000 }, async () => {
+  let latest = { bytes: signedEnvelope(payload("1.1.0"), keys.privateKey), etag: '"1"' };
+  const history = new Map();
+  let releaseOlder;
+  const newerPromoted = new Promise((resolve) => { releaseOlder = resolve; });
+  let reads = 0;
+  let releaseReads;
+  const bothRead = new Promise((resolve) => { releaseReads = resolve; });
+  const store = {
+    async getManifest() {
+      const current = latest;
+      if (++reads <= 2) {
+        if (reads === 2) releaseReads();
+        await bothRead;
+      }
+      return current;
+    },
+    async putArtifact() {},
+    async putHistory(_version, artifact, bytes) {
+      if (history.has(artifact)) assert.deepEqual(history.get(artifact), bytes);
+      else history.set(artifact, bytes);
+    },
+    async putManifest(bytes, etag) {
+      const version = readManifest(bytes, keys.publicKey).version;
+      if (version === "1.2.0") await newerPromoted;
+      assert.deepEqual(history.get(payload("1.1.0").artifact), signedEnvelope(payload("1.1.0"), keys.privateKey));
+      assert.deepEqual(history.get(payload(version).artifact), bytes);
+      if (etag !== latest.etag) return false;
+      latest = { bytes, etag: '"2"' };
+      if (version === "1.3.0") releaseOlder();
+      return true;
+    },
+  };
+  const results = await Promise.all(["1.2.0", "1.3.0"].map((version) => publish({ store, payload: payload(version), ...keys })));
+  assert.deepEqual(results, ["stale", "published"]);
+  assert.equal(readManifest(latest.bytes, keys.publicKey).version, "1.3.0");
+  assert.deepEqual([...history.values()].map((bytes) => readManifest(bytes, keys.publicKey).version).sort(), ["1.1.0", "1.2.0", "1.3.0"]);
+});
+
+test("successive releases retain signed history and cannot be rolled back by an older run", async () => {
+  let latest = { bytes: signedEnvelope(payload("1.1.0"), keys.privateKey), etag: '"1"' };
+  const history = new Map();
+  const artifacts = new Set([`stable/linux/artifacts/${payload("1.1.0").artifact}`]);
+  const store = {
+    async getManifest() { return latest; },
+    async putArtifact(path) {
+      assert.equal(artifacts.has(path), false);
+      artifacts.add(path);
+    },
+    async putHistory(_version, artifact, bytes) {
+      if (history.has(artifact)) assert.deepEqual(history.get(artifact), bytes);
+      else history.set(artifact, bytes);
+    },
+    async putManifest(bytes, etag) {
+      assert.equal(etag, latest.etag);
+      latest = { bytes, etag: `"${Number(latest.etag.slice(1, -1)) + 1}"` };
+      return true;
+    },
+  };
+  assert.equal(await publish({ store, payload: payload("1.2.0"), ...keys }), "published");
+  assert.equal(await publish({ store, payload: payload("1.3.0"), ...keys }), "published");
+  assert.equal(await publish({ store, payload: payload("1.2.0"), ...keys }), "stale");
+  assert.equal(readManifest(latest.bytes, keys.publicKey).version, "1.3.0");
+  assert.deepEqual([...history.values()].map((bytes) => readManifest(bytes, keys.publicKey).version), ["1.1.0", "1.2.0", "1.3.0"]);
+  assert.equal(artifacts.size, 5);
+});
+
+test("history writes are create-only and accept only byte-identical retries", async () => {
+  const originalFetch = globalThis.fetch;
+  const bytes = signedEnvelope(payload("1.2.0"), keys.privateKey);
+  const calls = [];
+  let existing = bytes;
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options });
+    return options.method === "PUT"
+      ? new Response(null, { status: 412 })
+      : new Response(existing);
+  };
+  try {
+    const store = blobStore("examplestorage", "updates", "test-token");
+    await store.putHistory("1.2.0", payload("1.2.0").artifact, bytes);
+    assert.equal(calls[0].options.headers["if-none-match"], "*");
+    assert.match(calls[0].url, /\/stable\/linux\/1\.2\.0\/manifest-Blocktalk-1\.2\.0-attempt-1\.AppImage\.json$/);
+    existing = Buffer.from("different");
+    await assert.rejects(store.putHistory("1.2.0", payload("1.2.0").artifact, bytes), /conflicts/);
+    await assert.rejects(store.putHistory("../unsafe", payload("1.2.0").artifact, bytes), /canonical/);
+    await assert.rejects(store.putHistory("1.2.0", "../unsafe.AppImage", bytes), /Invalid history/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("empty Blob feed publishes a version folder and retains the old updater artifact path", async () => {
+  const originalFetch = globalThis.fetch;
+  const dir = mkdtempSync(join(tmpdir(), "blocktalk-blob-test-"));
+  const data = Buffer.from("sample AppImage");
+  const file = join(dir, "app.AppImage");
+  writeFileSync(file, data);
+  const blobs = new Map();
+  let generation = 0;
+  globalThis.fetch = async (url, options) => {
+    const path = new URL(url).pathname.replace("/updates/", "");
+    const existing = blobs.get(path);
+    if (options.method !== "PUT") {
+      return existing
+        ? new Response(existing.bytes, { headers: { etag: existing.etag } })
+        : new Response(null, { status: 404, headers: { "x-ms-error-code": "BlobNotFound" } });
+    }
+    if ((options.headers["if-none-match"] === "*" && existing)
+        || (options.headers["if-match"] && options.headers["if-match"] !== existing?.etag)) {
+      if (options.body && typeof options.body.pipe === "function") {
+        for await (const _chunk of options.body) { /* Drain the rejected upload. */ }
+      }
+      return new Response(null, { status: 412 });
+    }
+    let bytes;
+    if (options.body && typeof options.body.pipe === "function") {
+      const chunks = [];
+      for await (const chunk of options.body) chunks.push(chunk);
+      bytes = Buffer.concat(chunks);
+    } else {
+      bytes = Buffer.from(options.body);
+    }
+    blobs.set(path, { bytes, etag: `"${++generation}"` });
+    return new Response(null, { status: 201 });
+  };
+  try {
+    const store = blobStore("examplestorage", "updates", "test-token");
+    const release = { ...payload("1.2.0"), size: data.length, sha256: createHash("sha256").update(data).digest("hex") };
+    assert.equal(await publish({ store, payload: release, ...keys, artifactPath: file }), "published");
+    const artifact = release.artifact;
+    assert.deepEqual(blobs.get(`stable/linux/1.2.0/artifacts/${artifact}`).bytes, data);
+    assert.deepEqual(blobs.get(`stable/linux/artifacts/${artifact}`).bytes, data);
+    const saved = blobs.get(`stable/linux/1.2.0/manifest-${artifact}.json`).bytes;
+    assert.deepEqual(readManifest(saved, keys.publicKey), release);
+    assert.deepEqual(blobs.get("stable/linux/manifest.json").bytes, saved);
+    assert.deepEqual(updater.verifyManifest(saved, keys.publicKey.export({ format: "pem", type: "spki" }), "1.1.0"), release);
+    assert.equal(await publish({ store, payload: payload("1.1.0"), ...keys, artifactPath: file }), "stale");
+  } finally {
+    globalThis.fetch = originalFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("blob requests use bearer auth and conditional manifest writes", async () => {

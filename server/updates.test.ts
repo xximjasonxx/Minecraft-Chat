@@ -14,6 +14,7 @@ const keys = ["MIN_SUPPORTED_CLIENT_VERSION", "UPDATE_BLOB_ENDPOINT", "UPDATE_BL
 const previous = keys.map((key) => process.env[key]);
 const manifestPath = "/api/updates/linux/stable/manifest";
 const artifactPath = "/api/updates/linux/stable/artifacts/Blocktalk-1.2.3.AppImage";
+const historyPath = "/api/updates/linux/stable/history/Blocktalk-1.2.3-attempt-1.AppImage.json";
 const envelope = '{ "payload": "eyJ2ZXJzaW9uIjoiMS4yLjMifQ==", "signature": "c2ln" }\n';
 let directory: string;
 let origin: string;
@@ -121,13 +122,23 @@ test("recovery endpoints require existing Azure authentication before touching s
   assert(address && typeof address === "object");
   const count = requests.length;
   try {
-    for (const path of [manifestPath, artifactPath, "/api/bootstrap"]) {
+    for (const path of [manifestPath, artifactPath, historyPath, "/api/bootstrap"]) {
       assert.equal((await fetch(`http://127.0.0.1:${address.port}${path}`)).status, 401);
     }
     assert.equal(requests.length, count);
   } finally {
     await new Promise<void>((resolve, reject) => secured.close((error) => error ? reject(error) : resolve()));
   }
+});
+
+test("historical signed manifests use the authenticated private feed", async () => {
+  requests.length = 0;
+  reply = async () => new Response(envelope);
+  const response = await fetch(`${origin}${historyPath}`);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(await response.text(), envelope);
+  assert.equal(requests[0].url.href, "https://testaccount.blob.core.windows.net/private-updates/stable/linux/1.2.3/manifest-Blocktalk-1.2.3-attempt-1.AppImage.json");
 });
 
 test("manifest is returned byte-for-byte from a fixed private Blob path", async () => {
@@ -202,6 +213,10 @@ test("only clean AppImage filenames and exact routes reach Blob", async () => {
     "/api/updates/linux/stable/artifacts/a..b.AppImage",
     "/api/updates/linux/stable/artifacts/a%2Fb.AppImage",
     "/api/updates/linux/stable/artifacts/other/file.AppImage",
+    "/api/updates/linux/stable/history/a..b.AppImage.json",
+    "/api/updates/linux/stable/history/a%2Fb.AppImage.json",
+    "/api/updates/linux/stable/history/other/file.AppImage.json",
+    "/api/updates/linux/stable/history/file.AppImage",
     "/api/updates/linux/beta/manifest",
   ]) {
     assert.equal((await fetch(`${origin}${path}`)).status, 404, path);
