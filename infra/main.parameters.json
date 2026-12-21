@@ -11,7 +11,7 @@
     "sharedResourceGroupName": { "value": "rg-shared-services" },
     "environmentResourceName": { "value": "cae-blocktalk-stg-6170" },
     "containerAppName": { "value": "ca-blocktalk-stg-6170" },
-    "appRevisionSuffix": { "value": "updatefeed-f246a21" },
+    "appRevisionSuffix": { "value": "scale-min1" },
     "registryName": { "value": "crblocktalkstg6170" },
     "registryPullIdentityName": { "value": "id-blocktalk-stg-6170" },
     "vaultName": { "value": "kv-blocktalk-stg-6170" },

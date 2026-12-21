@@ -145,7 +145,7 @@ resource app 'Microsoft.App/containerApps@2026-07-01' = {
         }
       ]
       scale: {
-        minReplicas: rolloutStage == 'privateSmoke' ? 1 : 0
+        minReplicas: rolloutStage == 'bootstrap' ? 0 : 1
         maxReplicas: 1
         pollingInterval: 30
         cooldownPeriod: 300

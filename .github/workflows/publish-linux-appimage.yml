@@ -61,7 +61,7 @@ jobs:
         run: |
           npm ci
           npm run electron:prepare
-          npx --no-install electron-builder --linux AppImage "-c.extraMetadata.version=$RELEASE_VERSION" "-c.artifactName=$ARTIFACT_FILENAME"
+          npx --no-install electron-builder --linux AppImage --publish never "-c.extraMetadata.version=$RELEASE_VERSION" "-c.artifactName=$ARTIFACT_FILENAME"
 
       - name: Azure OIDC login
         if: steps.gate.outputs.ready == 'true'
