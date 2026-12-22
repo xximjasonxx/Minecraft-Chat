@@ -1,49 +1,63 @@
 # Deployment workflows
 
-The workflows are independent:
+**Publish Linux AppImage** is the release coordinator. It runs on every main
+push and compares that revision with the most recent earlier successful main
+push of this workflow. If there is no usable baseline, it builds the desktop
+release. Documentation, infrastructure, and the website workflow alone are
+excluded from desktop inputs; unknown paths conservatively count as desktop
+inputs. A change to the website workflow or `scripts/render-public-page.mjs`
+alone reconciles the site without a desktop build. Shared publishing and
+verification scripts are desktop inputs. Other changes
+that are explicitly excluded do not publish anything.
 
-- **Publish Linux AppImage** runs on every push to main. It tests and builds
+- The reusable desktop flow tests and builds
   both the AppImage and Ubuntu `.deb`, signs their release metadata and publishes the private, versioned
   feed. Build dependencies run in a
   separate job without OIDC or signing secrets; a clean publisher job checks
   out current main, checks the build's inputs before accessing secrets, and
   receives the artifacts through integrity-checked workflow artifacts. The
   Debian artifact and its signed descriptor are staged before the private
-  AppImage feed advances. Keep the workflow
-  file and identity: its run number determines the release version. A commit
+  AppImage   feed advances. Keep the coordinator workflow file and identity: its run
+  number determines the release version. A commit
   can publish after an unrelated main change only while its desktop inputs
   still match main at the pre-promotion check. GitHub and Blob Storage cannot
   be updated atomically: a new commit can land after that check, so an older
   build may briefly publish until the newer run succeeds. Older versions cannot
-  replace a newer signed manifest. Re-running only the publisher reuses the
-  successful build attempt; already-uploaded private artifacts are accepted
-  only if their full contents match. Workflow artifacts expire after one day;
-  if an artifact has expired, re-run all jobs to build another attempt.
+  replace a newer signed manifest. Already-uploaded private artifacts are
+  accepted only if their full contents match.
   The publisher compares the transferred build-time public-key configuration
   with its signing key; it does not inspect the key embedded in the AppImage.
   Uncoordinated key changes fail closed and require a new build. Artifact
   integrity checks protect transfer, not against compromised build dependencies.
-  Re-run from a post-change commit rather than retrying an older workflow run.
-- **Publish public website** runs for website-source changes, on manual
-  dispatch, and after a desktop workflow completes, including a failure or
-  cancellation. It always checks out current main and reconciles the public
-  site from the latest verified private release. It requires both signed
+  A stale or already-published version fails the run.
+- The reusable website flow runs after a successful desktop flow, or alone for
+  website-only changes. It never follows a failed or cancelled desktop flow.
+  It uses the coordinator revision, verifies that it is still current main,
+  and reconciles the public site from the latest verified private release.
+  Missing or invalid signed manifests fail the job. It requires both signed
   artifacts and publishes `blocktalk-vX.Y.deb` alongside the AppImage. A failed
-  website job does not roll back the private feed; rerun that website job or
-  dispatch it on main after the complete private release exists.
+  website job does not roll back the private feed.
 - **Deploy infrastructure** is manual only. It previews the subscription-scope
   Bicep deployment and applies only if explicitly selected and confirmed.
 
-The signed publisher and its desktop-input matcher are shared. Every push
-triggers a desktop workflow, including documentation-only changes, but a
-release is not guaranteed: opt-out, failed checks, stale desktop inputs or
-replaced pending runs can prevent publication. Published versions advance
-monotonically and may have gaps. GitHub may replace pending runs within a
-concurrency group; each website run reads current main and the latest private
-feed instead of trusting an upstream run's artifact. The desktop and website
-groups are separate. Every push incurs build and artifact-transfer costs even
-when no desktop inputs changed; website reconciliation also verifies the
-complete public and private artifacts.
+The coordinator serializes both flows with a queue of up to 100 pending runs.
+Failed or cancelled pushes are not baselines: a later push compares all changes
+since the last successful push, so it carries unfinished work forward.
+GitHub can cancel additional runs when the queue is full; if no later push
+recovers them, dispatch a new desktop run. Main may advance between the final
+revision check and publication because GitHub and Blob Storage are not atomic.
+Published versions advance monotonically and may have gaps. Website
+reconciliation verifies the complete public and private artifacts.
+
+For recovery, dispatch **Publish Linux AppImage** on current main with
+`desktop` to create a fresh release and then reconcile the website, or
+`website` to repair the site from an already complete signed private release.
+The latter does not build or prove that the private release contains pending
+desktop changes. Manual runs do not become automatic routing baselines. Do not
+re-run old coordinator jobs: dispatch a fresh run instead. After enabling
+publication following an opt-out, dispatch `desktop` to establish a release.
+Before switching to the coordinator, let any old publisher runs finish or
+cancel them; old and new workflow concurrency groups do not coordinate.
 
 ## Required configuration
 

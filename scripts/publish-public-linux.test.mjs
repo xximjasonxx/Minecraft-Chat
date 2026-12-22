@@ -9,6 +9,16 @@ import { readManifest, signedEnvelope } from "./publish-linux-update.mjs";
 import { publicStores, publishPublic, renderPage, stageDeb } from "./publish-public-linux.mjs";
 
 const keys = generateKeyPairSync("ed25519");
+test("the signing module does not load website-only code on import", () => {
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { createRequire } from "node:module";
+    await import("./scripts/publish-public-linux.mjs");
+    const require = createRequire(import.meta.url);
+    if (require.cache[require.resolve("./scripts/render-public-page.mjs")]) process.exit(1);
+  `], { cwd: new URL("..", import.meta.url), encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+});
+
 const envelope = (version, attempt = 1) => signedEnvelope({
   version, channel: "stable", platform: "linux", artifact: `Blocktalk-${version}-attempt-${attempt}.AppImage`,
   size: 12, sha256: "a".repeat(64), minimumVersion: "0.1.0",

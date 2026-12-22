@@ -328,9 +328,7 @@ async function main() {
   if (result === "published") {
     console.log(`Published ${version}.`);
   } else {
-    const message = `Skipped release ${version}; main changed its desktop inputs or this version or a newer version is already published.`;
-    console.log(`::warning::${message}`);
-    if (env.GITHUB_STEP_SUMMARY) await appendFile(env.GITHUB_STEP_SUMMARY, `${message}\n`);
+    throw new Error(`Release ${version} was not published; main changed its desktop inputs or this version or a newer version is already published. Dispatch a new coordinator run on main.`);
   }
 }
 
