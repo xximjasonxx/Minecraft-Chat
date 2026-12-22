@@ -1,0 +1,64 @@
+name: Refresh signed Ubuntu repository
+
+on:
+  schedule:
+    - cron: '32 7 * * 1,4'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  refresh:
+    if: github.ref == 'refs/heads/main' && vars.ENABLE_UBUNTU_DEB_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment: blocktalk-apt-release
+    timeout-minutes: 30
+    concurrency:
+      group: linux-apt-stable
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ENABLE_UBUNTU_DEB_PUBLISH: ${{ vars.ENABLE_UBUNTU_DEB_PUBLISH }}
+      AZURE_STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
+      AZURE_STORAGE_CONTAINER: ${{ vars.AZURE_STORAGE_CONTAINER }}
+      BLOCKTALK_UPDATE_PUBLIC_KEY: ${{ vars.BLOCKTALK_UPDATE_PUBLIC_KEY }}
+      BLOCKTALK_APT_PUBLIC_KEY: ${{ vars.BLOCKTALK_APT_PUBLIC_KEY }}
+      BLOCKTALK_APT_TRUSTED_FINGERPRINTS: ${{ vars.BLOCKTALK_APT_TRUSTED_FINGERPRINTS }}
+      BLOCKTALK_APT_SIGNING_SUBKEY_FINGERPRINT: ${{ vars.BLOCKTALK_APT_SIGNING_SUBKEY_FINGERPRINT }}
+    steps:
+      - name: Check APT release configuration
+        env:
+          APT_CLIENT_ID: ${{ secrets.AZURE_APT_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          APT_SIGNING_KEY: ${{ secrets.BLOCKTALK_APT_SIGNING_KEY }}
+          APT_SIGNING_PASSPHRASE: ${{ secrets.BLOCKTALK_APT_SIGNING_PASSPHRASE }}
+        run: |
+          node -e 'for (const name of ["AZURE_STORAGE_ACCOUNT","AZURE_STORAGE_CONTAINER","BLOCKTALK_UPDATE_PUBLIC_KEY","BLOCKTALK_APT_PUBLIC_KEY","BLOCKTALK_APT_TRUSTED_FINGERPRINTS","BLOCKTALK_APT_SIGNING_SUBKEY_FINGERPRINT","APT_CLIENT_ID","AZURE_TENANT_ID","APT_SIGNING_KEY","APT_SIGNING_PASSPHRASE"]) if (!process.env[name]) throw new Error(`Missing ${name}.`);'
+
+      - name: Checkout current publisher
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Azure OIDC login
+        uses: azure/login@8216e11d8cd9b42fe925c852af8e76311ff067ac # v2
+        with:
+          client-id: ${{ secrets.AZURE_APT_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Renew previously signed APT metadata
+        env:
+          BLOCKTALK_APT_SIGNING_KEY: ${{ secrets.BLOCKTALK_APT_SIGNING_KEY }}
+          BLOCKTALK_APT_SIGNING_PASSPHRASE: ${{ secrets.BLOCKTALK_APT_SIGNING_PASSPHRASE }}
+        run: node scripts/publish-apt-repository.mjs refresh
