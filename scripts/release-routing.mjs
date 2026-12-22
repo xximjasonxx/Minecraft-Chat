@@ -38,7 +38,7 @@ export async function previousSuccessfulPush(env, fetchImpl = fetch) {
     }
     if (data.workflow_runs.length < 100) return null;
   }
-  throw new Error("Could not find a previous successful push within 1000 workflow runs.");
+  return null;
 }
 
 export async function checkMain(env, fetchImpl = fetch) {

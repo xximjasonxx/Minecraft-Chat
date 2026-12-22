@@ -83,6 +83,12 @@ test("routing uses the last successful earlier push and fails on API errors", as
   assert.equal(await previousSuccessfulPush(env, fetch), "b".repeat(40));
   assert.match(url, /event=push&status=success/);
   assert.equal(await previousSuccessfulPush(env, async () => Response.json({ workflow_runs: [] })), null);
+  let pages = 0;
+  assert.equal(await previousSuccessfulPush(env, async () => {
+    pages++;
+    return Response.json({ workflow_runs: Array.from({ length: 100 }, () => run(10, "a".repeat(40))) });
+  }), null);
+  assert.equal(pages, 10);
   await assert.rejects(previousSuccessfulPush(env, async () => new Response(null, { status: 403 })), /HTTP 403/);
   await assert.rejects(previousSuccessfulPush(env, async () => Response.json({ workflow_runs: [{}] })), /Invalid/);
 });
