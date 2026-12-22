@@ -10,6 +10,8 @@ const { createUpdateController } = require("./update-controller.cjs");
 const { getTrustedOrigin, getTrustedDownloadOrigin } = require("./trusted-origin.cjs");
 const { proposedFixtureWrite, runFixtureWrite } = require("./fixture.cjs");
 const { createLocalDiagnostic } = require("./local-diagnostic.cjs");
+const { listLocalMods } = require("./mod-inventory.cjs");
+const { createModActions } = require("./mod-actions.cjs");
 
 let server;
 let window;
@@ -77,6 +79,21 @@ async function start() {
   if (!app.isPackaged) app.dock?.setIcon(icon);
   const cloudFile = join(app.getPath("userData"), "cloud-device.bin");
   const minecraftFolder = createMinecraftFolderStore(join(app.getPath("userData"), "minecraft-folder.json"));
+  const modActions = createModActions({
+    folderStore: minecraftFolder,
+    approvalFile: join(app.getPath("userData"), "mod-action-approval.json"),
+    confirm: async ({ action, name, folder }) => {
+      const answer = await dialog.showMessageBox(window, {
+        type: "warning",
+        buttons: ["Cancel", "Approve once", "Allow for this session", "Always allow for this folder"],
+        defaultId: 0,
+        cancelId: 0,
+        message: `${action === "disable" ? "Disable" : "Enable"} ${name}?`,
+        detail: `Close Minecraft first. In ${JSON.stringify(folder)}, rename ${name} to ${action === "disable" ? `${name}.disabled` : name.slice(0, -".disabled".length)}. Session approval ends when Blocktalk closes. Always allow persists until revoked in Settings and applies only while this folder is selected. Approval covers only enabling and disabling existing mods, not other commands.`,
+      });
+      return ["cancel", "once", "session", "app"][answer.response] ?? "cancel";
+    },
+  });
   cloudStore = createCloudStore({
     safeStorage, platform: process.platform, file: cloudFile,
     trustedOrigin, version: app.getVersion(),
@@ -176,6 +193,22 @@ async function start() {
   ipcMain.handle("minecraft:folder", async (event) => {
     if (!isMainRequest(event)) throw new Error("Invalid Minecraft folder request.");
     return minecraftFolder.load();
+  });
+  ipcMain.handle("minecraft:list-mods", async (event) => {
+    if (!isMainRequest(event)) throw new Error("Invalid Minecraft inventory request.");
+    return listLocalMods(minecraftFolder);
+  });
+  ipcMain.handle("minecraft:mod-action", async (event, action, name) => {
+    if (!isMainRequest(event)) throw new Error("Invalid Minecraft mod action request.");
+    return modActions.change(action, name);
+  });
+  ipcMain.handle("minecraft:mod-action-scope", async (event) => {
+    if (!isMainRequest(event)) throw new Error("Invalid Minecraft mod action request.");
+    return modActions.scope();
+  });
+  ipcMain.handle("minecraft:revoke-mod-actions", async (event) => {
+    if (!isMainRequest(event)) throw new Error("Invalid Minecraft mod action request.");
+    return modActions.revoke();
   });
   ipcMain.handle("minecraft:choose-folder", async (event) => {
     if (!isMainRequest(event)) throw new Error("Invalid Minecraft folder request.");

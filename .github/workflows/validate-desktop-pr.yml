@@ -1,0 +1,53 @@
+name: Validate desktop pull request
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-desktop-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Test and build
+        run: |
+          npm ci
+          npm test
+          cargo test --locked --manifest-path native-host/Cargo.toml
+          npm run electron:prepare
+          docker run --rm --network none \
+            --mount "type=bind,source=$PWD/native-host/target/release/blocktalk-minecraft-guardian,target=/guardian,readonly" \
+            ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f /guardian </dev/null
+      - name: Package Ubuntu test build
+        env:
+          BLOCKTALK_UPDATE_PUBLIC_KEY_FILE: ${{ runner.temp }}/test-update-public.pem
+          BLOCKTALK_TRUSTED_BACKEND_ORIGIN: https://example.com
+          BLOCKTALK_PUBLIC_DOWNLOAD_ORIGIN: https://example.com
+        run: |
+          node -e 'const {generateKeyPairSync}=require("node:crypto"); require("node:fs").writeFileSync(process.env.BLOCKTALK_UPDATE_PUBLIC_KEY_FILE,generateKeyPairSync("ed25519").publicKey.export({type:"spki",format:"pem"}))'
+          npx --no-install electron-builder --linux deb --x64 --publish never \
+            "-c.deb.packageName=blocktalk-desktop" \
+            "-c.deb.maintainer=Blocktalk" \
+            "-c.deb.synopsis=Blocktalk desktop chat" \
+            "-c.deb.description=Blocktalk desktop chat application." \
+            "-c.extraMetadata.homepage=https://github.com/xximjasonxx/Minecraft-Chat" \
+            "-c.artifactName=blocktalk-test.deb"
+          dpkg-deb --info release/blocktalk-test.deb
+          dpkg-deb --fsys-tarfile release/blocktalk-test.deb |
+            tar -xOf - ./opt/Blocktalk/resources/bin/blocktalk-minecraft-guardian |
+            cmp - native-host/target/release/blocktalk-minecraft-guardian

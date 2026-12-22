@@ -2,6 +2,7 @@ import { FormEvent, KeyboardEvent, useCallback, useEffect, useLayoutEffect, useM
 import { apiFetch, beginSignIn, initializeAuth, signOut } from "./auth";
 import { minecraftWriteTestPrompt } from "../server/types";
 import { isLocalDiagnosticPrompt } from "./local-diagnostic";
+import { isModInventoryPrompt, localModInventoryReply } from "./mod-inventory";
 import type { Conversation, ModProject, Role, SessionData } from "./types";
 
 type View = "chat" | "mods" | "settings";
@@ -68,16 +69,19 @@ function App() {
   const [folderLoading, setFolderLoading] = useState(false);
   const [choosingFolder, setChoosingFolder] = useState(false);
   const [folderReadError, setFolderReadError] = useState(false);
+  const [modActionScope, setModActionScope] = useState<"ask" | "session" | "app" | "unknown">("unknown");
   const [savedNotice, setSavedNotice] = useState("");
   const [deleting, setDeleting] = useState(false);
   const [companionStatus, setCompanionStatus] = useState("Not checked");
   const [fixtureProposal, setFixtureProposal] = useState<string | null>(null);
   const [fixtureResult, setFixtureResult] = useState("");
   const [localDiagnosticResult, setLocalDiagnosticResult] = useState<{ conversationId: string | null; message: string } | null>(null);
+  const [inventoryResult, setInventoryResult] = useState<{ conversationId: string | null; prompt: string; message: string; names: string[] } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const folderReadId = useRef(0);
+  const modScopeReadId = useRef(0);
 
   useEffect(() => {
     if (new URLSearchParams(window.location.search).get("desktop") === "1") {
@@ -144,7 +148,7 @@ function App() {
     if (followLatest.current && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [active?.messages, fixtureProposal, fixtureResult, localDiagnosticResult]);
+  }, [active?.messages, fixtureProposal, fixtureResult, localDiagnosticResult, inventoryResult]);
 
   useEffect(() => {
     const viewport = window.visualViewport;
@@ -215,6 +219,10 @@ function App() {
     try {
       const conversation = await request<Conversation>("/api/conversations", role, { method: "POST", body: JSON.stringify({}) });
       setActive(conversation);
+      setInventoryResult(null);
+      setLocalDiagnosticResult(null);
+      setFixtureProposal(null);
+      setFixtureResult("");
       setView("chat");
       setSidebarOpen(false);
       setSession((current) => current ? { ...current, conversations: [conversation, ...current.conversations] } : current);
@@ -231,6 +239,10 @@ function App() {
     setBusy(true);
     try {
       setActive(await request<Conversation>(`/api/conversations/${encodeURIComponent(id)}`, role));
+      setInventoryResult(null);
+      setLocalDiagnosticResult(null);
+      setFixtureProposal(null);
+      setFixtureResult("");
       setView("chat");
       setSidebarOpen(false);
     } catch (cause) {
@@ -243,11 +255,35 @@ function App() {
   async function sendMessage(text = draft) {
     const content = text.trim();
     if (!content || busy || deleting) return;
+    if (isModInventoryPrompt(content)) {
+      const conversationId = active?.id ?? null;
+      followLatest.current = true;
+      setDraft("");
+      setError("");
+      setFixtureProposal(null);
+      setFixtureResult("");
+      setLocalDiagnosticResult(null);
+      setInventoryResult({ conversationId, prompt: content, message: "Checking the local Minecraft folder…", names: [] });
+      setBusy(true);
+      try {
+        const result = await localModInventoryReply(window.blocktalkDesktop);
+        setInventoryResult({ conversationId, prompt: content, ...result });
+      } catch {
+        setInventoryResult({ conversationId, prompt: content, message: "The local mod inventory could not be checked.", names: [] });
+      } finally {
+        setBusy(false);
+        textareaRef.current?.focus({ preventScroll: true });
+      }
+      return;
+    }
     if (isLocalDiagnosticPrompt(content) && window.blocktalkDesktop) {
       const conversationId = active?.id ?? null;
       followLatest.current = true;
       setDraft("");
       setError("");
+      setInventoryResult(null);
+      setFixtureProposal(null);
+      setFixtureResult("");
       setLocalDiagnosticResult({ conversationId, message: "Waiting for local test confirmation." });
       setBusy(true);
       try {
@@ -270,6 +306,7 @@ function App() {
     setFixtureProposal(null);
     setFixtureResult("");
     setLocalDiagnosticResult(null);
+    setInventoryResult(null);
     setDraft("");
     setBusy(true);
     let targetConversationId = active?.id;
@@ -374,6 +411,32 @@ function App() {
     }
   }
 
+  async function changeLocalMod(name: string) {
+    if (!window.blocktalkDesktop || busy || !inventoryResult) return;
+    const conversationId = inventoryResult.conversationId;
+    const action = name.toLowerCase().endsWith(".jar.disabled") ? "enable" : "disable";
+    setBusy(true);
+    setError("");
+    let changed = false;
+    try {
+      const result = await window.blocktalkDesktop.changeMod(action, name);
+      if (result.status === "cancelled") return;
+      changed = true;
+      const refreshed = await localModInventoryReply(window.blocktalkDesktop);
+      setInventoryResult({ conversationId, prompt: inventoryResult.prompt, ...refreshed });
+      setSavedNotice(`Mod ${action === "enable" ? "enabled" : "disabled"} locally.`);
+    } catch (cause) {
+      if (changed) {
+        setInventoryResult(null);
+        setError("The mod was changed, but the list could not be refreshed. Ask to list your mods again.");
+      } else {
+        setError(cause instanceof Error ? cause.message : "The local mod action failed.");
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function onComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
@@ -422,6 +485,10 @@ function App() {
     try {
       await request("/api/conversations", role, { method: "DELETE" });
       setActive(null);
+      setInventoryResult(null);
+      setLocalDiagnosticResult(null);
+      setFixtureProposal(null);
+      setFixtureResult("");
       setSession((current) => current ? { ...current, conversations: [] } : current);
       setSavedNotice("Your chat history was cleared.");
     } catch (cause) {
@@ -443,7 +510,11 @@ function App() {
       } : current);
       setActive((current) => current?.id === id ? null : current);
       setFixtureProposal((current) => current === id ? null : current);
-      if (active?.id === id) setFixtureResult("");
+      if (active?.id === id) {
+        setFixtureResult("");
+        setInventoryResult(null);
+        setLocalDiagnosticResult(null);
+      }
       setSavedNotice("Chat deleted.");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not delete that chat.");
@@ -507,6 +578,32 @@ function App() {
     });
     return () => { active = false; };
   }, [view]);
+
+  useEffect(() => {
+    if (!window.blocktalkDesktop || view !== "settings") return;
+    let active = true;
+    const readId = ++modScopeReadId.current;
+    setModActionScope("unknown");
+    void window.blocktalkDesktop.modActionScope().then((scope) => {
+      if (active && readId === modScopeReadId.current) setModActionScope(scope);
+    }).catch(() => {
+      if (active && readId === modScopeReadId.current) setError("Could not read mod action approval settings.");
+    });
+    return () => { active = false; };
+  }, [view, minecraftFolder]);
+
+  async function revokeModActions() {
+    if (!window.blocktalkDesktop) return;
+    modScopeReadId.current++;
+    setModActionScope("unknown");
+    try {
+      await window.blocktalkDesktop.revokeModActions();
+      setModActionScope("ask");
+      setSavedNotice("Mod action approval revoked.");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not revoke mod action approval.");
+    }
+  }
 
   async function chooseMinecraftFolder() {
     if (!window.blocktalkDesktop || folderLoading || choosingFolder) return;
@@ -627,7 +724,7 @@ function App() {
               onScroll={({ currentTarget: pane }) => {
                 followLatest.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 48;
               }}>
-              {!active?.messages.length ? (
+              {!active?.messages.length && !(inventoryResult && inventoryResult.conversationId === (active?.id ?? null)) ? (
                 <div className="welcome">
                   <div className="welcome-glow" />
                   <div className="welcome-emblem"><span className="emblem-cube">✦</span><i /><i /><i /></div>
@@ -646,7 +743,7 @@ function App() {
               ) : (
                 <div className="message-stack">
                   <div className="messages-heading"><span className="tiny-spark">✦</span><span>YOUR ADVENTURE</span><span className="heading-line" /></div>
-                  {active.messages.map((message) => (
+                  {active?.messages.map((message) => (
                     <article key={message.id} className={`message-row message-${message.role}`}>
                       <Avatar role={message.role === "assistant" ? "assistant" : "child"} small />
                       <div className="message-body">
@@ -661,7 +758,11 @@ function App() {
                       </div>
                     </article>
                   ))}
-                  {fixtureProposal === active.id && window.blocktalkDesktop && (
+                  {inventoryResult && inventoryResult.conversationId === (active?.id ?? null) && <>
+                    <article className="message-row message-user"><Avatar role="child" small /><div className="message-body"><div className="message-meta"><strong>{greetingName}</strong></div><p>{inventoryResult.prompt}</p></div></article>
+                    <article className="message-row message-assistant"><Avatar small /><div className="message-body"><div className="message-meta"><strong>Blocktalk · local only</strong></div><p role="status">{inventoryResult.message}</p>{inventoryResult.names.length > 0 && <ul>{inventoryResult.names.map((name, index) => <li key={`${index}-${name}`}>{name} {window.blocktalkDesktop && /^[A-Za-z0-9][A-Za-z0-9._+ -]{0,180}\.jar(?:\.disabled)?$/i.test(name) && <button className="small-primary" disabled={busy} onClick={() => void changeLocalMod(name)}>{name.toLowerCase().endsWith(".jar.disabled") ? "Enable" : "Disable"}</button>}</li>)}</ul>}</div></article>
+                  </>}
+                  {fixtureProposal === active?.id && active && window.blocktalkDesktop && (
                     <div className="clarification-choices">
                       <button onClick={() => void confirmFixtureWrite()} disabled={busy}>Review temporary mod install test</button>
                     </div>
@@ -737,7 +838,7 @@ function App() {
               <section className="settings-card wide-card">
                 <div className="card-kicker"><span className="card-icon">▦</span> MINECRAFT FOLDER</div>
                 <h2>Minecraft location</h2>
-                <p>Choose your Minecraft instance folder. The location stays on this device. Blocktalk checks whether the folder exists but does not inspect its contents. Selecting it does not install mods or allow changes to your files.</p>
+                <p>Choose your Java Minecraft instance folder. The location stays on this device. When asked to list your mods, Blocktalk reads only filenames in its mods directory and displays them locally. Selecting it does not install mods or allow changes to your files.</p>
                 {window.blocktalkDesktop ? <>
                   <p role="status">{folderReadError ? "Saved folder could not be read. Choose a folder to replace it." : minecraftFolder
                     ? `${minecraftFolder.path}${minecraftFolder.available ? "" : " (folder not available)"}`
@@ -747,6 +848,12 @@ function App() {
                   </button>
                 </> : <p>Folder selection is available in the Blocktalk desktop app.</p>}
               </section>
+              {window.blocktalkDesktop && <section className="settings-card">
+                <div className="card-kicker"><span className="card-icon">◈</span> MOD ACTION APPROVAL</div>
+                <p>Enable or disable existing mods only. Close Minecraft first. Approval never permits other commands or sharing local data.</p>
+                <p role="status">{modActionScope === "app" ? "Always allowed for the selected folder until revoked." : modActionScope === "session" ? "Allowed for the selected folder until Blocktalk closes." : modActionScope === "ask" ? "Ask before each mod action." : "Approval status unavailable or loading."}</p>
+                <button className="small-primary" type="button" disabled={busy} onClick={() => void revokeModActions()}>Revoke mod action approval</button>
+              </section>}
               <section className="settings-card">
                 <div className="card-kicker"><span className="card-icon">◈</span> COMPANION</div>
                 <p role="status">{companionStatus}</p>
