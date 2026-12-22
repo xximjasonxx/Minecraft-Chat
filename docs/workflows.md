@@ -83,6 +83,15 @@ workflow; until that role assignment is removed, a compromised desktop
 publisher can modify the public website. Remove the assignment after the new
 identity and workflow have been verified.
 
+The coordinator must explicitly forward `AZURE_WEBSITE_CLIENT_ID` by name,
+even though it exists only in `blocktalk-public-website`. GitHub resolves its
+value in the called job's environment; declaring it under `workflow_call`
+alone does not make it available. The reusable contract requires the mapping,
+and the configuration gate still rejects an empty value before Azure login.
+Do not move this secret to repository scope, inherit all secrets, or substitute
+the desktop identity to fix a missing mapping. See
+[GitHub's environment-secret forwarding rules](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow).
+
 Linux publishing and site reconciliation require the repository variable
 `ENABLE_LINUX_APPIMAGE_PUBLISH` to equal `true`. The build also needs
 `BLOCKTALK_PUBLIC_DOWNLOAD_ORIGIN`, the canonical HTTPS origin of the actual

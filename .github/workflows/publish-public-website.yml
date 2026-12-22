@@ -6,7 +6,7 @@ on:
       AZURE_TENANT_ID:
         required: false
       AZURE_WEBSITE_CLIENT_ID:
-        required: false
+        required: true
 
 permissions:
   contents: read
