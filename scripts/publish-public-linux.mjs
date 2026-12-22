@@ -1,13 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { createHash, createPublicKey } from "node:crypto";
-import { createWriteStream } from "node:fs";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { createReadStream, createWriteStream } from "node:fs";
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
-import { blobStore, compareVersions, readManifest } from "./publish-linux-update.mjs";
+import { blobStore, compareVersions, hasCurrentDesktopInputs, keysFromEnv, readManifest, releaseFromRun, signedEnvelope } from "./publish-linux-update.mjs";
 
 function releaseFromEnvelope(bytes, key) {
   if (bytes.length > 64 * 1024) throw new Error("Release manifest is too large.");
@@ -21,8 +21,35 @@ function releaseFromEnvelope(bytes, key) {
   return release;
 }
 
-export function renderPage(envelope, key) {
+function debFromEnvelope(bytes, key, release) {
+  if (!bytes || bytes.length > 64 * 1024) throw new Error("Ubuntu package manifest is missing or too large.");
+  const descriptor = readManifest(bytes, key);
+  const deb = descriptor.deb;
+  const name = `blocktalk-v${release.version.replace(/\.0$/, "")}.deb`;
+  if (descriptor.version !== release.version || descriptor.artifact !== release.artifact
+      || !release.version.endsWith(".0") || !deb || deb.artifact !== name
+      || !Number.isSafeInteger(deb.size) || deb.size <= 0 || deb.size > 2 * 1024 ** 3
+      || typeof deb.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(deb.sha256)) {
+    throw new Error("Ubuntu package manifest does not match the release.");
+  }
+  return deb;
+}
+
+export async function stageDeb({ store, release, deb, file, privateKey, publicKey, directory, isCurrent }) {
+  const bytes = signedEnvelope({ version: release.version, channel: "stable", platform: "linux", artifact: release.artifact, deb }, privateKey);
+  debFromEnvelope(bytes, publicKey, release);
+  if (!await isCurrent()) throw new Error("Main no longer matches the built desktop inputs.");
+  const prefix = `stable/linux/deb/${release.artifact}/`;
+  const manifestFile = join(directory, "deb-manifest.json");
+  await writeFile(manifestFile, bytes, { mode: 0o600 });
+  await store.putArtifact(prefix + deb.artifact, file, deb.size, deb.sha256);
+  await store.putArtifact(prefix + "manifest.json", manifestFile, bytes.length, createHash("sha256").update(bytes).digest("hex"));
+  if (!await isCurrent()) throw new Error("Main changed while staging the Ubuntu package.");
+}
+
+export function renderPage(envelope, key, debEnvelope) {
   const release = releaseFromEnvelope(envelope, key);
+  const deb = debFromEnvelope(debEnvelope, key, release);
   return Buffer.from(`<!doctype html>
 <!-- signed-release:${envelope.toString("base64")} -->
 <html lang="en">
@@ -100,29 +127,36 @@ export function renderPage(envelope, key) {
       <p class="eyebrow">Built for your next adventure</p>
       <h1 id="download-title">Download Blocktalk <span>for Linux.</span></h1>
       <p class="lead">Bring the conversation along. Download the Linux app and get ready to connect, one block at a time.</p>
-      <a class="download" href="releases/${release.artifact}"><span class="download-arrow" aria-hidden="true">↓</span> Download for Linux</a>
-      <p class="release-meta"><strong>Version ${release.version}</strong> &nbsp;·&nbsp; Linux x86-64 AppImage<br>${release.size.toLocaleString("en-US")} bytes</p>
+      <a class="download" href="/releases/${deb.artifact}"><span class="download-arrow" aria-hidden="true">↓</span> Download for Ubuntu (.deb)</a>
+      <p class="release-meta"><strong>Version ${release.version}</strong> &nbsp;·&nbsp; Linux x86-64<br>${deb.size.toLocaleString("en-US")} bytes &nbsp;·&nbsp; <a href="/releases/${release.artifact}">Download AppImage instead</a></p>
     </div>
     <div class="scene" aria-hidden="true"><div class="sun"></div><div class="ridge"></div><div class="ground"></div><div class="cube"><div class="cube-top"></div><div class="cube-left"></div><div class="cube-right"></div></div><div class="scene-note">A WORLD OF CONVERSATION</div></div>
   </section>
   <section class="content" aria-labelledby="steps-title">
     <p class="section-kicker">01 / Getting started</p>
     <h2 id="steps-title">Three steps to get going.</h2>
-    <p class="section-intro">No installer wizard needed. Just download, verify, and launch.</p>
+    <p class="section-intro">Download, verify, and install the package.</p>
     <ol class="steps">
-      <li><h3>Download the app</h3><p>Save the Linux x86-64 AppImage to your computer.</p></li>
-      <li><h3>Verify your download</h3><p>Run <code>sha256sum ${release.artifact}</code> and compare it with a trusted hash obtained through a separate channel.</p></li>
-      <li><h3>Make it executable</h3><p>Use your file properties or run <code>chmod +x ${release.artifact}</code>, then open the AppImage.</p></li>
+      <li><h3>Download the app</h3><p>Save the Ubuntu x86-64 package to your computer.</p></li>
+      <li><h3>Verify your download</h3><p>Verify the signed manifest as described below, then compare <code>sha256sum ${deb.artifact}</code> with its signed hash.</p></li>
+      <li><h3>Install</h3><p>Open the verified package in your software installer, or run <code>sudo apt install ./${deb.artifact}</code>.</p></li>
     </ol>
     <div class="verify">
       <div><p class="section-kicker">02 / Verify before opening</p><h2>Trust, then launch.</h2></div>
       <div class="verify-copy">
-        <p>Compare the download's SHA-256 with the expected hash from the Blocktalk maintainer through a separate trusted channel before running the file. The hash shown here can catch accidental corruption, but neither it nor the key fingerprint on this page is independent proof of authenticity. A key fingerprint identifies a key; it does not verify the AppImage by itself.</p>
+        <p>Obtain the release Ed25519 public key from the Blocktalk maintainer through a separate trusted channel. Neither the hashes nor the key fingerprint on this page is independent proof of authenticity. With that trusted key saved as <code>blocktalk-public.pem</code>, download the signed package manifest and run:</p>
+        <p><code>jq -r .payload ${deb.artifact}.manifest.json | base64 -d &gt; payload.json<br>jq -r .signature ${deb.artifact}.manifest.json | base64 -d &gt; signature.bin<br>openssl pkeyutl -verify -pubin -inkey blocktalk-public.pem -rawin -in payload.json -sigfile signature.bin<br>jq '{version, deb}' payload.json<br>wc -c &lt; ${deb.artifact}<br>sha256sum ${deb.artifact}</code></p>
+        <p>For the AppImage, download its signed manifest and verify it with the same independently obtained key. You can also compare its SHA-256 with a hash obtained from the maintainer through a separate trusted channel:</p>
+        <p><code>jq -r .payload ${release.artifact}.manifest.json | base64 -d &gt; payload.json<br>jq -r .signature ${release.artifact}.manifest.json | base64 -d &gt; signature.bin<br>openssl pkeyutl -verify -pubin -inkey blocktalk-public.pem -rawin -in payload.json -sigfile signature.bin<br>jq '{version, artifact, size, sha256}' payload.json<br>wc -c &lt; ${release.artifact}<br>sha256sum ${release.artifact}</code></p>
+        <p>For either download, proceed only if OpenSSL reports a successful signature and the signed artifact name, size and SHA-256 match your download. A valid signature alone does not establish that a release is current; check the version through a separate trusted channel.</p>
+        <p>After verifying the Ubuntu package, install it using your software installer or <code>sudo apt install ./${deb.artifact}</code>.</p>
+        <p>After verifying the AppImage, run <code>chmod +x ${release.artifact}</code> to make it executable, then open it.</p>
         <dl class="fingerprints">
-          <div><dt>SHA-256 reported by this page</dt><dd><code>${release.sha256}</code></dd></div>
+          <div><dt>Ubuntu package SHA-256 reported by this page</dt><dd><code>${deb.sha256}</code></dd></div>
+          <div><dt>AppImage SHA-256 reported by this page</dt><dd><code>${release.sha256}</code></dd></div>
           <div><dt>Release signing key SPKI SHA-256 fingerprint</dt><dd><code>${createHash("sha256").update(key.export({ type: "spki", format: "der" })).digest("hex")}</code></dd></div>
         </dl>
-        <p><a href="releases/${release.artifact}.manifest.json">Download the signed release manifest</a></p>
+        <p><a href="/releases/${deb.artifact}.manifest.json">Download signed package manifest</a> · <a href="/releases/${release.artifact}.manifest.json">Download signed AppImage manifest</a></p>
       </div>
     </div>
   </section>
@@ -135,11 +169,11 @@ export function renderPage(envelope, key) {
 
 export async function publishPublic({ privateStore, publicStore, publicKey, directory }) {
   let downloadedEnvelope;
+  let downloadedDebEnvelope;
   for (let attempt = 0; attempt < 10; attempt++) {
     const current = await privateStore.getManifest();
     if (!current) throw new Error("Private release manifest is missing.");
     const release = releaseFromEnvelope(current.bytes, publicKey);
-    const page = renderPage(current.bytes, publicKey);
     const previous = await publicStore.getIndex();
     let alreadyCurrent = false;
     if (previous) {
@@ -155,15 +189,27 @@ export async function publishPublic({ privateStore, publicStore, publicKey, dire
         alreadyCurrent = true;
       }
     }
+    const debEnvelope = await privateStore.getDebManifest(release);
+    const deb = debFromEnvelope(debEnvelope, publicKey, release);
+    const page = renderPage(current.bytes, publicKey, debEnvelope);
     const file = join(directory, release.artifact);
+    const debFile = join(directory, deb.artifact);
     if (!downloadedEnvelope?.equals(current.bytes)) {
       await privateStore.downloadArtifact(release, file);
       downloadedEnvelope = current.bytes;
     }
-    await publicStore.putArtifact(release, file);
+    if (!downloadedDebEnvelope?.equals(debEnvelope)) {
+      await privateStore.downloadDeb(release, deb, debFile);
+      downloadedDebEnvelope = debEnvelope;
+    }
     await publicStore.putEnvelope(release, current.bytes);
+    await publicStore.putEnvelope(deb, debEnvelope);
+    await publicStore.putArtifact(release, file);
+    await publicStore.putArtifact(deb, debFile);
     const refreshed = await privateStore.getManifest();
     if (!refreshed || !refreshed.bytes.equals(current.bytes)) continue;
+    const refreshedDeb = await privateStore.getDebManifest(release);
+    if (!refreshedDeb || !refreshedDeb.equals(debEnvelope)) throw new Error("Ubuntu package manifest changed during publication.");
     if (alreadyCurrent && previous.bytes.equals(page)) return "current";
     if (await publicStore.putIndex(page, previous?.etag)) return "published";
   }
@@ -184,22 +230,40 @@ export function publicStores(account, container, token) {
       ...options.headers,
     },
   });
+  async function download(path, release, file) {
+    const response = await request(container, path);
+    if (!response.ok || !response.body) throw new Error(`Private artifact read failed: HTTP ${response.status}.`);
+    const hash = createHash("sha256");
+    let size = 0;
+    const source = Readable.fromWeb(response.body);
+    source.on("data", (chunk) => {
+      size += chunk.length;
+      hash.update(chunk);
+      if (size > release.size) source.destroy(new Error("Private artifact exceeds its signed size."));
+    });
+    await pipeline(source, createWriteStream(file, { flags: "w", mode: 0o600 }));
+    if (size !== release.size || hash.digest("hex") !== release.sha256) throw new Error("Private artifact integrity verification failed.");
+  }
   return {
     privateStore: {
       getManifest: privateStore.getManifest,
       async downloadArtifact(release, file) {
-        const response = await request(container, `stable/linux/artifacts/${release.artifact}`);
-        if (!response.ok || !response.body) throw new Error(`Private artifact read failed: HTTP ${response.status}.`);
-        const hash = createHash("sha256");
+        await download(`stable/linux/artifacts/${release.artifact}`, release, file);
+      },
+      async getDebManifest(release) {
+        const response = await request(container, `stable/linux/deb/${release.artifact}/manifest.json`);
+        if (!response.ok || !response.body) throw new Error(`Ubuntu package manifest read failed: HTTP ${response.status}.`);
+        const chunks = [];
         let size = 0;
-        const source = Readable.fromWeb(response.body);
-        source.on("data", (chunk) => {
+        for await (const chunk of response.body) {
           size += chunk.length;
-          hash.update(chunk);
-          if (size > release.size) source.destroy(new Error("Private artifact exceeds its signed size."));
-        });
-        await pipeline(source, createWriteStream(file, { flags: "w", mode: 0o600 }));
-        if (size !== release.size || hash.digest("hex") !== release.sha256) throw new Error("Private artifact integrity verification failed.");
+          if (size > 64 * 1024) throw new Error("Ubuntu package manifest is too large.");
+          chunks.push(chunk);
+        }
+        return Buffer.concat(chunks);
+      },
+      async downloadDeb(release, deb, file) {
+        await download(`stable/linux/deb/${release.artifact}/${deb.artifact}`, deb, file);
       },
     },
     publicStore: {
@@ -271,6 +335,43 @@ export function publicStores(account, container, token) {
 
 async function main() {
   const env = process.env;
+  if (process.argv[2] === "stage-deb") {
+    const keys = keysFromEnv(env);
+    if (!env.BUILD_RUN_ATTEMPT) throw new Error("Successful build attempt is required.");
+    const release = releaseFromRun(env.GITHUB_RUN_NUMBER, env.BUILD_RUN_ATTEMPT);
+    if (BigInt(env.BUILD_RUN_ATTEMPT) > BigInt(env.GITHUB_RUN_ATTEMPT)
+        || env.RELEASE_VERSION !== release.version || env.ARTIFACT_FILENAME !== release.artifact) {
+      throw new Error("Ubuntu package release does not match the build.");
+    }
+    const buildKey = createPublicKey(await readFile("release/blocktalk-deb-update-public.pem"));
+    if (!buildKey.export({ type: "spki", format: "der" }).equals(keys.publicKey.export({ type: "spki", format: "der" }))) {
+      throw new Error("Ubuntu build public key does not match the signing key.");
+    }
+    const artifact = `blocktalk-v${release.version.replace(/\.0$/, "")}.deb`;
+    const files = (await readdir("release")).filter((name) => name.endsWith(".deb"));
+    if (files.length !== 1 || files[0] !== artifact) throw new Error("Expected exactly the versioned Ubuntu package.");
+    const file = join("release", artifact);
+    const info = await stat(file);
+    if (!info.isFile() || !Number.isSafeInteger(info.size) || info.size <= 0 || info.size > 2 * 1024 ** 3) throw new Error("Invalid Ubuntu package.");
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(file)) hash.update(chunk);
+    const cleanEnv = { ...env };
+    delete cleanEnv.BLOCKTALK_UPDATE_PRIVATE_KEY;
+    delete cleanEnv.GITHUB_TOKEN;
+    const token = execFileSync("az", ["account", "get-access-token", "--resource", "https://storage.azure.com/", "--query", "accessToken", "--output", "tsv"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cleanEnv }).trim();
+    if (!token) throw new Error("Azure CLI did not return a Storage token.");
+    const directory = await mkdtemp(join(tmpdir(), "blocktalk-deb-stage-"));
+    try {
+      await stageDeb({ store: blobStore(env.AZURE_STORAGE_ACCOUNT, env.AZURE_STORAGE_CONTAINER, token), release,
+        deb: { artifact, size: info.size, sha256: hash.digest("hex") }, file, ...keys, directory,
+        isCurrent: () => hasCurrentDesktopInputs(env.GITHUB_REPOSITORY, env.GITHUB_SHA, env.GITHUB_TOKEN) });
+      console.log(`Staged signed Ubuntu package ${release.version}.`);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+    return;
+  }
+  if (process.argv[2]) throw new Error("Expected stage-deb or no argument.");
   if (!env.BLOCKTALK_UPDATE_PUBLIC_KEY || !/^-----BEGIN PUBLIC KEY-----\r?\n/.test(env.BLOCKTALK_UPDATE_PUBLIC_KEY)) {
     throw new Error("Release public key is required.");
   }

@@ -24,10 +24,20 @@ function trustedOrigin() {
   }
 }
 
+function downloadOrigin() {
+  try {
+    if (!process.env.BLOCKTALK_PUBLIC_DOWNLOAD_ORIGIN) throw new Error();
+    return validateOrigin(process.env.BLOCKTALK_PUBLIC_DOWNLOAD_ORIGIN);
+  } catch {
+    throw new Error("BLOCKTALK_PUBLIC_DOWNLOAD_ORIGIN must be a trusted HTTPS origin for Linux packaging.");
+  }
+}
+
 exports.beforePack = async (context) => {
   if (context.electronPlatformName === "linux") {
     await publicKey();
     trustedOrigin();
+    downloadOrigin();
   }
 };
 
@@ -35,6 +45,6 @@ exports.afterPack = async (context) => {
   if (context.electronPlatformName === "linux") {
     await writeFile(join(context.appOutDir, "resources", "blocktalk-update-public-key.pem"), await publicKey());
     await writeFile(join(context.appOutDir, "resources", "blocktalk-update-config.json"),
-      JSON.stringify({ origin: trustedOrigin() }));
+      JSON.stringify({ origin: trustedOrigin(), downloadOrigin: downloadOrigin() }));
   }
 };

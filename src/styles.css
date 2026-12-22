@@ -91,9 +91,6 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .crumb-slash { color: #515b54; }
 .crumb-current { color: #dde4dd; }
 .topbar-right { display: flex; align-items: center; gap: 13px; }
-.deb-update-button { min-height: 28px; }
-.deb-update-status { max-width: 290px; color: #b9cab9; font-size: 10px; }
-.deb-update-cancel { padding: 4px 7px; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 5px; cursor: pointer; font-size: 10px; }
 .offline-pill { display: inline-flex; align-items: center; gap: 7px; padding: 5px 9px; border: 1px solid #2d382f; border-radius: 99px; color: #a7b3a8; font: 9px var(--mono); }
 .offline-pill > span, .status-dot { width: 6px; height: 6px; border-radius: 50%; background: #8ae274; box-shadow: 0 0 8px #8ae27460; }
 .chat-view { display: flex; width: 100%; min-height: 0; flex: 1; flex-direction: column; }

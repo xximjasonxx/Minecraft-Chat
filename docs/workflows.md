@@ -2,12 +2,14 @@
 
 The workflows are independent:
 
-- **Publish Linux AppImage** runs on main changes to desktop, companion and
-  packaged application inputs. It tests, builds and signs the AppImage and
-  publishes the existing private, versioned feed. Build dependencies run in a
+- **Publish Linux AppImage** runs on every push to main. It tests and builds
+  both the AppImage and Ubuntu `.deb`, signs their release metadata and publishes the private, versioned
+  feed. Build dependencies run in a
   separate job without OIDC or signing secrets; a clean publisher job checks
   out current main, checks the build's inputs before accessing secrets, and
-  receives the AppImage through an integrity-checked workflow artifact. Keep the workflow
+  receives the artifacts through integrity-checked workflow artifacts. The
+  Debian artifact and its signed descriptor are staged before the private
+  AppImage feed advances. Keep the workflow
   file and identity: its run number determines the release version. A commit
   can publish after an unrelated main change only while its desktop inputs
   still match main at the pre-promotion check. GitHub and Blob Storage cannot
@@ -25,17 +27,23 @@ The workflows are independent:
 - **Publish public website** runs for website-source changes, on manual
   dispatch, and after a desktop workflow completes, including a failure or
   cancellation. It always checks out current main and reconciles the public
-  site from the latest verified private manifest. A failed website job does not
-  roll back the private feed; rerun that website job or dispatch it on main.
+  site from the latest verified private release. It requires both signed
+  artifacts and publishes `blocktalk-vX.Y.deb` alongside the AppImage. A failed
+  website job does not roll back the private feed; rerun that website job or
+  dispatch it on main after the complete private release exists.
 - **Deploy infrastructure** is manual only. It previews the subscription-scope
   Bicep deployment and applies only if explicitly selected and confirmed.
 
-The signed publisher and its desktop-input matcher are shared, so changes to
-either intentionally trigger both desktop and website flows. Website,
-documentation and infrastructure changes alone do not build a desktop release.
-GitHub may replace pending runs within a concurrency group; each website run
-reads current main and the latest private feed instead of trusting an upstream
-run's artifact. The desktop and website groups are separate.
+The signed publisher and its desktop-input matcher are shared. Every push
+triggers a desktop workflow, including documentation-only changes, but a
+release is not guaranteed: opt-out, failed checks, stale desktop inputs or
+replaced pending runs can prevent publication. Published versions advance
+monotonically and may have gaps. GitHub may replace pending runs within a
+concurrency group; each website run reads current main and the latest private
+feed instead of trusting an upstream run's artifact. The desktop and website
+groups are separate. Every push incurs build and artifact-transfer costs even
+when no desktop inputs changed; website reconciliation also verifies the
+complete public and private artifacts.
 
 ## Required configuration
 
@@ -60,6 +68,18 @@ The existing desktop identity still has `$web` write access from the previous
 workflow; until that role assignment is removed, a compromised desktop
 publisher can modify the public website. Remove the assignment after the new
 identity and workflow have been verified.
+
+Linux publishing and site reconciliation require the repository variable
+`ENABLE_LINUX_APPIMAGE_PUBLISH` to equal `true`. The build also needs
+`BLOCKTALK_PUBLIC_DOWNLOAD_ORIGIN`, the canonical HTTPS origin of the actual
+public website, with no trailing slash, path, credentials, query, or fragment.
+It is embedded in the app; changing it requires a new trusted build. Configure
+the existing `AZURE_STORAGE_ACCOUNT`, `AZURE_STORAGE_CONTAINER`,
+`UPDATE_MINIMUM_VERSION`, `BLOCKTALK_TRUSTED_BACKEND_ORIGIN`, and
+`BLOCKTALK_UPDATE_PUBLIC_KEY` variables, together with the existing
+`BLOCKTALK_UPDATE_PRIVATE_KEY` signing secret and OIDC secrets. Both packages
+are mandatory when publishing is enabled; `ENABLE_UBUNTU_DEB_PUBLISH` is no
+longer used. No APT signing key or APT publishing identity is needed.
 
 For infrastructure, configure `blocktalk-infrastructure-preview` and
 `blocktalk-infrastructure` GitHub environments with required reviewers and

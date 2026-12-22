@@ -12,4 +12,13 @@ function getTrustedOrigin({ isPackaged, platform, resourcesPath, environmentOrig
   }
 }
 
-module.exports = { getTrustedOrigin };
+function getTrustedDownloadOrigin({ resourcesPath }) {
+  try {
+    const config = JSON.parse(readFileSync(join(resourcesPath, "blocktalk-update-config.json"), "utf8"));
+    return validateOrigin(config.downloadOrigin);
+  } catch {
+    throw new Error("The packaged trusted download configuration is missing or invalid.");
+  }
+}
+
+module.exports = { getTrustedOrigin, getTrustedDownloadOrigin };

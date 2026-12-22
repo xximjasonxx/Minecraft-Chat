@@ -4,7 +4,7 @@ const fs = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
-const { compareVersions, verifyManifest, readManifest, installArtifact, createLinuxUpdater } = require("./linux-updater.cjs");
+const { compareVersions, verifyManifest, readManifest, createLinuxUpdateChecker } = require("./linux-updater.cjs");
 
 const keys = generateKeyPairSync("ed25519");
 const publicKey = keys.publicKey.export({ type: "spki", format: "pem" });
@@ -40,7 +40,9 @@ test("verifies exact signed bytes, version ordering and metadata", () => {
     { channel: "beta" }, { platform: "darwin" }, { version: "01.2.3" },
     { version: "1.1.0-01" }, { minimumVersion: "1.0" }, { size: 2.5 },
   ]) assert.throws(() => verifyManifest(envelope({ ...metadata, ...bad }), publicKey, "1.0.0"));
-  assert.throws(() => verifyManifest(envelope({ ...metadata, minimumVersion: "1.0.1" }), publicKey, "1.0.0"), /too old/);
+  assert.deepEqual(verifyManifest(envelope({ ...metadata, minimumVersion: "1.0.1" }), publicKey, "1.0.0"),
+    { ...metadata, minimumVersion: "1.0.1" });
+  assert.throws(() => verifyManifest(envelope({ ...metadata, minimumVersion: "1.2.0" }), publicKey, "1.0.0"), /metadata/);
 });
 
 test("bounds manifest streams", async () => {
@@ -48,35 +50,7 @@ test("bounds manifest streams", async () => {
   assert.deepEqual(await readManifest(new Response("ok")), Buffer.from("ok"));
 });
 
-test("atomic install preserves permissions and leaves original intact on verification, stream and rename failures", async () => {
-  const dir = await fs.mkdtemp(join(tmpdir(), "blocktalk-update-test-"));
-  const appImage = join(dir, "current.AppImage");
-  try {
-    await fs.writeFile(appImage, "original", { mode: 0o751 });
-    for (const [body, manifest, fileSystem] of [
-      [Buffer.from("bad"), metadata, undefined],
-      [bytes, { ...metadata, sha256: "0".repeat(64) }, undefined],
-      [bytes, { ...metadata, size: 1 }, undefined],
-      [new ReadableStream({ start(controller) { controller.error(new Error("network")); } }), metadata, undefined],
-      [bytes, metadata, { ...fs, rename: async () => { throw new Error("rename failed"); } }],
-    ]) {
-      await assert.rejects(installArtifact(new Response(body), manifest, appImage, fileSystem));
-      assert.equal(await fs.readFile(appImage, "utf8"), "original");
-      assert.deepEqual(await fs.readdir(dir), ["current.AppImage"]);
-    }
-    await installArtifact(new Response(bytes), metadata, appImage);
-    assert.deepEqual(await fs.readFile(appImage), bytes);
-    assert.equal((await fs.stat(appImage)).mode & 0o777, 0o751);
-    const link = join(dir, "link.AppImage");
-    await fs.symlink(appImage, link);
-    await assert.rejects(installArtifact(new Response(bytes), metadata, link), /regular file/);
-    assert.deepEqual(await fs.readFile(appImage), bytes);
-  } finally {
-    await fs.rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("full check downloads only a verified newer artifact", async () => {
+test("checks signed metadata without downloading or changing an artifact", async () => {
   const dir = await fs.mkdtemp(join(tmpdir(), "blocktalk-update-test-"));
   try {
     const keyPath = join(dir, "key.pem"), appImage = join(dir, "app.AppImage");
@@ -87,13 +61,13 @@ test("full check downloads only a verified newer artifact", async () => {
       calls.push(artifact);
       return new Response(artifact ? bytes : envelope());
     } };
-    const updater = createLinuxUpdater({ cloudStore, publicKeyPath: keyPath, appImage, version: "1.0.0" });
-    assert.equal(await updater.checkAndInstall({}), true);
-    assert.deepEqual(calls, [undefined, metadata.artifact]);
-    assert.deepEqual(await fs.readFile(appImage), bytes);
+    const updater = createLinuxUpdateChecker({ cloudStore, publicKeyPath: keyPath, version: "1.0.0" });
+    assert.deepEqual(await updater.check({}), metadata);
+    assert.deepEqual(calls, [undefined]);
+    assert.equal(await fs.readFile(appImage, "utf8"), "old");
     calls.length = 0;
-    const current = createLinuxUpdater({ cloudStore, publicKeyPath: keyPath, appImage, version: "1.1.0" });
-    assert.equal(await current.checkAndInstall({}), false);
+    const current = createLinuxUpdateChecker({ cloudStore, publicKeyPath: keyPath, version: "1.1.0" });
+    assert.equal(await current.check({}), null);
     assert.deepEqual(calls, [undefined]);
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
