@@ -16,10 +16,9 @@ export const desktopReleaseInputs = [
   "tsconfig.json",
   "vite.config.ts",
   "scripts/build-electron.mjs",
-  "scripts/apt-*.mjs",
   "scripts/desktop-release-inputs.mjs",
   "scripts/electron-*.cjs",
-  "scripts/publish-apt-repository.mjs",
+  "scripts/publish-public-linux.mjs",
   "scripts/publish-linux-update.mjs",
 ];
 
@@ -28,10 +27,6 @@ export function isDesktopReleaseInput(path) {
     if (pattern.endsWith("/**")) return path.startsWith(pattern.slice(0, -2));
     if (pattern === "scripts/electron-*.cjs") {
       return path.startsWith("scripts/electron-") && path.endsWith(".cjs")
-        && !path.slice("scripts/".length).includes("/");
-    }
-    if (pattern === "scripts/apt-*.mjs") {
-      return path.startsWith("scripts/apt-") && path.endsWith(".mjs")
         && !path.slice("scripts/".length).includes("/");
     }
     return path === pattern;

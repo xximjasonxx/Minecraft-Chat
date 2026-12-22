@@ -1,6 +1,5 @@
-const { createHash, createPublicKey, randomBytes, verify } = require("node:crypto");
-const { lstat, open, readFile, rename, unlink } = require("node:fs/promises");
-const { basename, dirname, isAbsolute, join } = require("node:path");
+const { createPublicKey, verify } = require("node:crypto");
+const { readFile } = require("node:fs/promises");
 
 const MAX_MANIFEST_BYTES = 64 * 1024;
 const MAX_ARTIFACT_BYTES = 2 * 1024 * 1024 * 1024;
@@ -63,10 +62,8 @@ function verifyManifest(envelopeBytes, publicKey, currentVersion) {
   parseVersion(currentVersion);
   parseVersion(payload.version);
   parseVersion(payload.minimumVersion);
+  if (compareVersions(payload.minimumVersion, payload.version) > 0) throw new Error("Invalid update manifest metadata.");
   if (compareVersions(payload.version, currentVersion) <= 0) return null;
-  if (compareVersions(currentVersion, payload.minimumVersion) < 0) {
-    throw new Error("This version is too old for the available update.");
-  }
   return payload;
 }
 
@@ -89,63 +86,14 @@ async function readManifest(response) {
   }
 }
 
-async function installArtifact(response, manifest, appImage, fs = { lstat, open, rename, unlink }) {
-  if (!isAbsolute(appImage)) throw new Error("Invalid AppImage path.");
-  const original = await fs.lstat(appImage);
-  if (!original.isFile() || !(original.mode & 0o111)) throw new Error("The current AppImage is not an executable regular file.");
-  const temporary = join(dirname(appImage), `.${basename(appImage)}.${randomBytes(16).toString("hex")}.tmp`);
-  let file;
-  let created = false;
-  let reader;
-  try {
-    file = await fs.open(temporary, "wx", 0o600);
-    created = true;
-    if (!response.body) throw new Error("Update artifact is empty.");
-    reader = response.body.getReader();
-    const hash = createHash("sha256");
-    let size = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > manifest.size) throw new Error("Update artifact size does not match.");
-      hash.update(value);
-      await file.writeFile(value);
-    }
-    if (size !== manifest.size || hash.digest("hex") !== manifest.sha256) throw new Error("Update artifact verification failed.");
-    await file.chmod(original.mode & 0o777);
-    await file.sync();
-    await file.close();
-    file = null;
-    const current = await fs.lstat(appImage);
-    if (!current.isFile() || current.dev !== original.dev || current.ino !== original.ino) {
-      throw new Error("The current AppImage changed during the update.");
-    }
-    await fs.rename(temporary, appImage);
-    created = false;
-  } finally {
-    if (reader) await reader.cancel().catch(() => {});
-    if (file) await file.close().catch(() => {});
-    if (created) await fs.unlink(temporary).catch(() => {});
-  }
-}
-
-function createLinuxUpdater({ cloudStore, publicKeyPath, appImage, version }) {
+function createLinuxUpdateChecker({ cloudStore, publicKeyPath, version }) {
   return {
-    async checkAndInstall(credentials) {
+    async check(credentials) {
       const key = await readFile(publicKeyPath);
       const envelope = await readManifest(await cloudStore.updateRequest(credentials));
-      const manifest = verifyManifest(envelope, key, version);
-      if (!manifest) return false;
-      const artifact = await cloudStore.updateRequest(credentials, manifest.artifact);
-      try {
-        await installArtifact(artifact, manifest, appImage);
-      } finally {
-        if (artifact.body && !artifact.body.locked) await artifact.body.cancel().catch(() => {});
-      }
-      return true;
+      return verifyManifest(envelope, key, version);
     },
   };
 }
 
-module.exports = { compareVersions, verifyManifest, readManifest, installArtifact, createLinuxUpdater };
+module.exports = { compareVersions, verifyManifest, readManifest, createLinuxUpdateChecker };

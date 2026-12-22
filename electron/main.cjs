@@ -1,14 +1,13 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, session } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, session, shell } = require("electron");
 const { randomBytes } = require("node:crypto");
 const { join } = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { getCompanionStatus } = require("./companion.cjs");
 const { createMinecraftFolderStore } = require("./minecraft-folder.cjs");
 const { createCloudStore } = require("./cloud.cjs");
-const { createLinuxUpdater } = require("./linux-updater.cjs");
+const { createLinuxUpdateChecker } = require("./linux-updater.cjs");
 const { createUpdateController } = require("./update-controller.cjs");
-const { createDebUpdater, installedPackage, isUbuntu2204 } = require("./packagekit-updater.cjs");
-const { getTrustedOrigin } = require("./trusted-origin.cjs");
+const { getTrustedOrigin, getTrustedDownloadOrigin } = require("./trusted-origin.cjs");
 const { proposedFixtureWrite, runFixtureWrite } = require("./fixture.cjs");
 const { createLocalDiagnostic } = require("./local-diagnostic.cjs");
 
@@ -24,17 +23,17 @@ let latestChatRequest = null;
 let fixtureRunning = false;
 let selectingMinecraftFolder = false;
 let trustedOrigin;
+let trustedDownloadOrigin;
 let packagedConfigError;
-let debUpdater;
-let debDetectionError;
-let updateCloseNotice = false;
-let debUpdateConfirming = false;
-let debUpdateTimer;
+let updateTimer;
 try {
   trustedOrigin = getTrustedOrigin({
     isPackaged: app.isPackaged, platform: process.platform, resourcesPath: process.resourcesPath,
     environmentOrigin: process.env.BLOCKTALK_TRUSTED_BACKEND_ORIGIN,
   });
+  if (app.isPackaged && process.platform === "linux") {
+    trustedDownloadOrigin = getTrustedDownloadOrigin({ resourcesPath: process.resourcesPath });
+  }
 } catch (error) {
   trustedOrigin = "";
   packagedConfigError = error;
@@ -48,18 +47,6 @@ function isMainRequest(event) {
   } catch {
     return false;
   }
-}
-
-function preventQuitDuringUpdate(event) {
-  if (!debUpdater?.isInstalling()) return;
-  event.preventDefault();
-  if (updateCloseNotice) return;
-  updateCloseNotice = true;
-  void dialog.showMessageBox(window, {
-    type: "info", title: "System update in progress",
-    message: "Wait for the update to finish or request cancellation before closing Blocktalk.",
-    detail: "Cancellation may not be immediate. If the connection is lost, the system transaction may continue.",
-  }).catch(() => {}).finally(() => { updateCloseNotice = false; });
 }
 
 async function loadCloud() {
@@ -95,17 +82,17 @@ async function start() {
     trustedOrigin, version: app.getVersion(),
   });
   await loadCloud();
-  const updater = app.isPackaged && process.platform === "linux" && process.env.APPIMAGE
-    ? createLinuxUpdater({
+  const checker = app.isPackaged && process.platform === "linux"
+    ? createLinuxUpdateChecker({
       cloudStore, publicKeyPath: join(process.resourcesPath, "blocktalk-update-public-key.pem"),
-      appImage: process.env.APPIMAGE, version: app.getVersion(),
+      version: app.getVersion(),
     })
     : null;
-  const checkForUpdates = updater && createUpdateController({
-    app, dialog, updater, getCloudState: () => ({ credentials: cloudCredentials, error: cloudError }),
-    appImage: process.env.APPIMAGE, args: process.argv.slice(1),
+  const checkForUpdates = checker && createUpdateController({
+    dialog, checker, getCloudState: () => ({ credentials: cloudCredentials, error: cloudError }),
+    getWindow: () => window && !window.isDestroyed() ? window : null,
+    openDownloadPage: () => shell.openExternal(`${trustedDownloadOrigin}/`),
   });
-  if (checkForUpdates && await checkForUpdates(true)) return;
   const { createAppServer } = await import(pathToFileURL(join(root, "desktop-build", "server.mjs")).href);
   server = createAppServer({
     authConfig: { mode: "local-mock" },
@@ -153,22 +140,14 @@ async function start() {
   window.webContents.on("will-redirect", (event, url) => {
     if (new URL(url).origin !== origin) event.preventDefault();
   });
-  window.once("ready-to-show", () => window.show());
-  window.on("close", preventQuitDuringUpdate);
+  window.once("ready-to-show", () => {
+    window.show();
+    if (checkForUpdates) void checkForUpdates(true);
+  });
   window.on("closed", () => { window = null; });
-
-  if (app.isPackaged && process.platform === "linux" && process.arch === "x64" && !process.env.APPIMAGE) {
-    void (async () => {
-      if (!await isUbuntu2204() || !await installedPackage(process.execPath) || !window || window.isDestroyed()) return;
-      debUpdater = createDebUpdater({ executable: process.execPath });
-      void debUpdater.check();
-      // PackageKit reads the system's existing APT metadata; it does not refresh sources here.
-      debUpdateTimer = setInterval(() => { void debUpdater.check(); }, 4 * 60 * 60 * 1000);
-      debUpdateTimer.unref();
-    })().catch((error) => {
-      console.error("Could not detect Ubuntu package updates:", error.message);
-      debDetectionError = "Could not check system update support. Check PackageKit and your software sources.";
-    });
+  if (checkForUpdates) {
+    updateTimer = setInterval(() => { void checkForUpdates(true); }, 4 * 60 * 60 * 1000);
+    updateTimer.unref();
   }
 
   const companionExecutable = () => app.isPackaged
@@ -189,32 +168,6 @@ async function start() {
   ipcMain.handle("companion:status", async (event) => {
     if (!isMainRequest(event)) throw new Error("Invalid companion request.");
     return getCompanionStatus(companionExecutable());
-  });
-  ipcMain.handle("deb-update:status", (event) => {
-    if (!isMainRequest(event)) throw new Error("Invalid update request.");
-    return debUpdater?.status() ?? (debDetectionError
-      ? { phase: "unavailable", message: debDetectionError } : { phase: "unsupported" });
-  });
-  ipcMain.handle("deb-update:install", async (event) => {
-    if (!isMainRequest(event) || !debUpdater) throw new Error("Invalid update request.");
-    if (debUpdateConfirming || debUpdater.status().phase !== "available") throw new Error("No package update is available.");
-    debUpdateConfirming = true;
-    try {
-      const answer = await dialog.showMessageBox(window, {
-        type: "question", buttons: ["Cancel", "Update"], defaultId: 0, cancelId: 0,
-        title: "Update Blocktalk", message: "Ask an adult to approve the Blocktalk system update.",
-        detail: "Your system may request administrator authorization. Updates use your configured trusted software sources.",
-      });
-      if (answer.response !== 1) return debUpdater.status();
-      if (!isMainRequest(event)) throw new Error("Invalid update request.");
-      return await debUpdater.install();
-    } finally {
-      debUpdateConfirming = false;
-    }
-  });
-  ipcMain.handle("deb-update:cancel", async (event) => {
-    if (!isMainRequest(event) || !debUpdater) throw new Error("Invalid update request.");
-    return debUpdater.cancel();
   });
   ipcMain.handle("companion:local-diagnostic", async (event) => {
     if (!isMainRequest(event)) throw new Error("Invalid companion request.");
@@ -288,6 +241,7 @@ async function start() {
       if (cloudError) {
         return { ok: false, error: cloudError };
       }
+      if (checkForUpdates) void checkForUpdates(true);
       return { ok: true };
     } catch (error) {
       const allowed = new Set([
@@ -311,7 +265,7 @@ async function start() {
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     ...(process.platform === "darwin" ? [{ role: "appMenu" }] : []),
     { label: "Blocktalk", submenu: [
-      ...(updater ? [{ label: "Check for Updates…", click: () => { void checkForUpdates(false); } }] : []),
+      ...(checkForUpdates ? [{ label: "Check for Updates…", click: () => { void checkForUpdates(false); } }] : []),
       { role: "quit" },
     ] },
     ...(process.platform === "darwin" ? [{ role: "editMenu" }] : []),
@@ -339,12 +293,8 @@ if (!app.requestSingleInstanceLock({ trustedOrigin })) {
     app.quit();
   });
   app.on("window-all-closed", () => app.quit());
-  app.on("before-quit", (event) => {
-    if (debUpdater?.isInstalling()) {
-      preventQuitDuringUpdate(event);
-      return;
-    }
-    if (debUpdateTimer) clearInterval(debUpdateTimer);
+  app.on("before-quit", () => {
+    if (updateTimer) clearInterval(updateTimer);
     if (server) {
       server.close();
       server.closeAllConnections();
