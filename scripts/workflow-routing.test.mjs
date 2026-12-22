@@ -72,6 +72,21 @@ test("route desktop, website-only, combined and irrelevant changes", () => {
   assert.doesNotMatch(coordinator, /secrets: inherit/);
 });
 
+test("website caller explicitly forwards its environment secret without desktop credentials", () => {
+  const caller = coordinator.split("\n  website:\n")[1];
+  assert.ok(caller);
+  assert.match(caller, /AZURE_WEBSITE_CLIENT_ID: \$\{\{ secrets\.AZURE_WEBSITE_CLIENT_ID \}\}/);
+  assert.match(caller, /AZURE_TENANT_ID: \$\{\{ secrets\.AZURE_TENANT_ID \}\}/);
+  assert.doesNotMatch(caller, /secrets: inherit|BLOCKTALK_UPDATE_PRIVATE_KEY|secrets\.AZURE_CLIENT_ID/);
+  const contract = website.split("\njobs:\n")[0];
+  assert.match(contract, /AZURE_WEBSITE_CLIENT_ID:\n        required: true/);
+  assert.match(website, /environment: blocktalk-public-website/);
+  assert.match(website, /WEBSITE_CLIENT_ID: \$\{\{ secrets\.AZURE_WEBSITE_CLIENT_ID \}\}/);
+  assert.match(website, /client-id: \$\{\{ secrets\.AZURE_WEBSITE_CLIENT_ID \}\}/);
+  assert.match(website, /id-token: write/);
+  assert.match(website, /if \(!e\[key\]\) throw new Error/);
+});
+
 test("routing uses the last successful earlier push and fails on API errors", async () => {
   const env = { GITHUB_REPOSITORY: "owner/repo", GITHUB_RUN_NUMBER: "9", GITHUB_TOKEN: "token" };
   const run = (number, sha) => ({ run_number: number, head_sha: sha, event: "push", head_branch: "main", conclusion: "success" });
