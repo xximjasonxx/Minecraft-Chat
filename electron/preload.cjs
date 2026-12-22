@@ -6,6 +6,9 @@ contextBridge.exposeInMainWorld("blocktalkDesktop", {
   getMinecraftFolder: () => ipcRenderer.invoke("minecraft:folder"),
   chooseMinecraftFolder: () => ipcRenderer.invoke("minecraft:choose-folder"),
   runFixtureWrite: () => ipcRenderer.invoke("fixture:write"),
+  getDebUpdateStatus: () => ipcRenderer.invoke("deb-update:status"),
+  installDebUpdate: () => ipcRenderer.invoke("deb-update:install"),
+  cancelDebUpdate: () => ipcRenderer.invoke("deb-update:cancel"),
 });
 
 contextBridge.exposeInMainWorld("blocktalkCloud", {

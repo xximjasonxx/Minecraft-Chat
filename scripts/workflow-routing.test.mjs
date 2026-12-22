@@ -8,6 +8,7 @@ const read = (file) => readFileSync(new URL(`../.github/workflows/${file}`, impo
 const desktop = read("publish-linux-appimage.yml");
 const website = read("publish-public-website.yml");
 const infrastructure = read("deploy-infrastructure.yml");
+const aptRefresh = read("refresh-apt-repository.yml");
 function pushPaths(workflow) {
   const section = /(?:^|\n)  push:\n([\s\S]*?)(?=\n  [a-z_]+:|\n\S)/.exec(workflow)?.[1];
   assert.ok(section);
@@ -71,4 +72,30 @@ test("infrastructure changes never automatically apply", () => {
   assert.match(infrastructure, /needs: preview/);
   assert.match(infrastructure, /inputs\.action == 'deploy' && inputs\.confirmation == 'DEPLOY'/);
   assert.match(infrastructure, /group: blocktalk-infrastructure/);
+});
+
+test("Ubuntu publishing and expiry renewal are opt-in and isolate release signing", () => {
+  const build = desktop.split("\n  build:\n")[1]?.split("\n  build-deb:\n")[0];
+  const debBuild = desktop.split("\n  build-deb:\n")[1]?.split("\n  publish:\n")[0];
+  const debPublisher = desktop.split("\n  publish-deb:\n")[1];
+  assert.ok(build && debBuild && debPublisher);
+  assert.match(debBuild, /vars\.ENABLE_UBUNTU_DEB_PUBLISH == 'true'/);
+  assert.match(debBuild, /-c\.deb\.packageName=blocktalk-desktop/);
+  assert.match(debBuild, /blocktalk-v\$\{RELEASE_VERSION%\.0\}\.deb/);
+  assert.match(debBuild, /needs\.build\.outputs\.version/);
+  assert.match(debBuild, /docker run --rm --network none[\s\S]*ubuntu:22\.04@sha256:[0-9a-f]{64} \/guardian <\/dev\/null/);
+  assert.match(debBuild, /cmp - native-host\/target\/release\/blocktalk-minecraft-guardian/);
+  const packageJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const dependencies = packageJson.build.deb.depends;
+  for (const dependency of ["libgbm1", "libasound2t64 | libasound2", "packagekit"]) {
+    assert.ok(dependencies.includes(dependency), dependency);
+  }
+  assert.doesNotMatch(build + debBuild, /BLOCKTALK_APT_SIGNING_KEY|BLOCKTALK_APT_SIGNING_PASSPHRASE/);
+  assert.match(debPublisher, /vars\.ENABLE_UBUNTU_DEB_PUBLISH == 'true'/);
+  assert.match(debPublisher, /needs: \[build, build-deb, publish\]/);
+  assert.ok(debPublisher.indexOf("Check APT release configuration") < debPublisher.indexOf("azure/login@"));
+  assert.match(debPublisher, /environment: blocktalk-apt-release/);
+  assert.match(aptRefresh, /vars\.ENABLE_UBUNTU_DEB_PUBLISH == 'true'/);
+  assert.match(aptRefresh, /group: linux-apt-stable/);
+  assert.ok(aptRefresh.indexOf("Check APT release configuration") < aptRefresh.indexOf("azure/login@"));
 });

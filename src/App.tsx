@@ -74,10 +74,26 @@ function App() {
   const [fixtureProposal, setFixtureProposal] = useState<string | null>(null);
   const [fixtureResult, setFixtureResult] = useState("");
   const [localDiagnosticResult, setLocalDiagnosticResult] = useState<{ conversationId: string | null; message: string } | null>(null);
+  const [debUpdate, setDebUpdate] = useState<DebUpdateStatus>({ phase: "unsupported" });
   const scrollRef = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const folderReadId = useRef(0);
+
+  useEffect(() => {
+    if (!window.blocktalkDesktop) return;
+    let active = true;
+    const refresh = () => {
+      void window.blocktalkDesktop?.getDebUpdateStatus().then((status) => {
+        if (active) setDebUpdate(status);
+      }).catch(() => {
+        if (active) setDebUpdate({ phase: "unavailable", message: "Could not read the system update status." });
+      });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 2000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, []);
 
   useEffect(() => {
     if (new URLSearchParams(window.location.search).get("desktop") === "1") {
@@ -538,8 +554,25 @@ function App() {
     });
   }
 
+  const updateControl = <>
+    {debUpdate.phase === "available" && <button className="small-primary deb-update-button" onClick={() => {
+      void window.blocktalkDesktop?.installDebUpdate().then(setDebUpdate).catch(() => {
+        setError("Could not start the system update.");
+      });
+    }}>Update</button>}
+    {(debUpdate.phase === "installing" || debUpdate.phase === "cancelling") && <>
+      <span className="deb-update-status" role="status">{debUpdate.message}{debUpdate.percentage != null ? ` ${debUpdate.percentage}%` : ""}</span>
+      {debUpdate.phase === "installing" && <button className="deb-update-cancel" onClick={() => {
+        void window.blocktalkDesktop?.cancelDebUpdate().then(setDebUpdate).catch(() => {
+          setError("Could not request cancellation.");
+        });
+      }}>Cancel update</button>}
+    </>}
+    {["installed", "failed", "unknown", "unavailable"].includes(debUpdate.phase) && <span className="deb-update-status" role="status">{debUpdate.message}</span>}
+  </>;
+
   if (!authReady) {
-    return <main className="loading-screen"><div className="brand-mark">✦</div><p>{error || "Preparing secure sign-in…"}</p></main>;
+    return <main className="loading-screen"><div className="brand-mark">✦</div><p>{error || "Preparing secure sign-in…"}</p>{updateControl}</main>;
   }
 
   if (authMode === "azure" && !authSignedIn) {
@@ -549,11 +582,12 @@ function App() {
       <p>Use your family account to continue. Your chats stay private to your account.</p>
       {error && <p role="alert">{error}</p>}
       <button className="small-primary" onClick={signIn}>Sign in with Microsoft</button>
+      {updateControl}
     </main>;
   }
 
   if (!displaySession) {
-    return <main className="loading-screen"><div className="brand-mark">✦</div><p>{error || "Waking up the block world…"}</p></main>;
+    return <main className="loading-screen"><div className="brand-mark">✦</div><p>{error || "Waking up the block world…"}</p>{updateControl}</main>;
   }
 
   return (
@@ -613,6 +647,7 @@ function App() {
             {view === "chat" && <><span className="crumb-slash">/</span><span className="crumb-current">{conversationLabel}</span></>}
           </div>
           <div className="topbar-right">
+            {updateControl}
             <span className="offline-pill"><span /> {session ? "Backend connected" : "Backend not connected"}</span>
             <Avatar role="child" small />
           </div>

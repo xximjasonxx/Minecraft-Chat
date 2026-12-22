@@ -73,6 +73,8 @@ To test the local process connection without selecting a Minecraft folder, enter
 
 ### Linux desktop updates
 
+For an optional Ubuntu 22.04 amd64 `.deb` and in-app system-package updates, see [Ubuntu Debian package updates](docs/ubuntu-deb.md). That public signed APT channel requires separate operator setup and is disabled by default; it does not replace the private AppImage feed.
+
 The update feed is for the Linux AppImage only; there is no macOS update channel. The workflow builds on an x86-64 Ubuntu runner, so confirm the Linux computer is compatible. Previously installed builds do not contain the updater and cannot update themselves: a trusted adult must manually install an independently verified updater-enabled AppImage once as a bridge. Retain the protected OS keyring and saved Blocktalk data. Do not copy a signing private key to the desktop.
 
 After enrollment, an updater-enabled AppImage checks for updates at startup. When a newer version is available, Blocktalk downloads and verifies it before opening the main window, then installs and relaunches. The app also provides a manual update check. If lookup, download, verification, or installation fails, Blocktalk warns and opens the existing version; the backend may still deny online actions when that version is below its configured minimum. A reachable backend and the saved device credential are required for checks. The update signing trust root must be protected and verified independently when distributing the bridge build. A published bridge must be independently verified and tested on Linux before relying on it.

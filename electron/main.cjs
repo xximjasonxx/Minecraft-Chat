@@ -7,6 +7,7 @@ const { createMinecraftFolderStore } = require("./minecraft-folder.cjs");
 const { createCloudStore } = require("./cloud.cjs");
 const { createLinuxUpdater } = require("./linux-updater.cjs");
 const { createUpdateController } = require("./update-controller.cjs");
+const { createDebUpdater, installedPackage, isUbuntu2204 } = require("./packagekit-updater.cjs");
 const { getTrustedOrigin } = require("./trusted-origin.cjs");
 const { proposedFixtureWrite, runFixtureWrite } = require("./fixture.cjs");
 const { createLocalDiagnostic } = require("./local-diagnostic.cjs");
@@ -24,6 +25,11 @@ let fixtureRunning = false;
 let selectingMinecraftFolder = false;
 let trustedOrigin;
 let packagedConfigError;
+let debUpdater;
+let debDetectionError;
+let updateCloseNotice = false;
+let debUpdateConfirming = false;
+let debUpdateTimer;
 try {
   trustedOrigin = getTrustedOrigin({
     isPackaged: app.isPackaged, platform: process.platform, resourcesPath: process.resourcesPath,
@@ -42,6 +48,18 @@ function isMainRequest(event) {
   } catch {
     return false;
   }
+}
+
+function preventQuitDuringUpdate(event) {
+  if (!debUpdater?.isInstalling()) return;
+  event.preventDefault();
+  if (updateCloseNotice) return;
+  updateCloseNotice = true;
+  void dialog.showMessageBox(window, {
+    type: "info", title: "System update in progress",
+    message: "Wait for the update to finish or request cancellation before closing Blocktalk.",
+    detail: "Cancellation may not be immediate. If the connection is lost, the system transaction may continue.",
+  }).catch(() => {}).finally(() => { updateCloseNotice = false; });
 }
 
 async function loadCloud() {
@@ -136,7 +154,22 @@ async function start() {
     if (new URL(url).origin !== origin) event.preventDefault();
   });
   window.once("ready-to-show", () => window.show());
+  window.on("close", preventQuitDuringUpdate);
   window.on("closed", () => { window = null; });
+
+  if (app.isPackaged && process.platform === "linux" && process.arch === "x64" && !process.env.APPIMAGE) {
+    void (async () => {
+      if (!await isUbuntu2204() || !await installedPackage(process.execPath) || !window || window.isDestroyed()) return;
+      debUpdater = createDebUpdater({ executable: process.execPath });
+      void debUpdater.check();
+      // PackageKit reads the system's existing APT metadata; it does not refresh sources here.
+      debUpdateTimer = setInterval(() => { void debUpdater.check(); }, 4 * 60 * 60 * 1000);
+      debUpdateTimer.unref();
+    })().catch((error) => {
+      console.error("Could not detect Ubuntu package updates:", error.message);
+      debDetectionError = "Could not check system update support. Check PackageKit and your software sources.";
+    });
+  }
 
   const companionExecutable = () => app.isPackaged
     ? join(process.resourcesPath, "bin", "blocktalk-minecraft-guardian")
@@ -156,6 +189,32 @@ async function start() {
   ipcMain.handle("companion:status", async (event) => {
     if (!isMainRequest(event)) throw new Error("Invalid companion request.");
     return getCompanionStatus(companionExecutable());
+  });
+  ipcMain.handle("deb-update:status", (event) => {
+    if (!isMainRequest(event)) throw new Error("Invalid update request.");
+    return debUpdater?.status() ?? (debDetectionError
+      ? { phase: "unavailable", message: debDetectionError } : { phase: "unsupported" });
+  });
+  ipcMain.handle("deb-update:install", async (event) => {
+    if (!isMainRequest(event) || !debUpdater) throw new Error("Invalid update request.");
+    if (debUpdateConfirming || debUpdater.status().phase !== "available") throw new Error("No package update is available.");
+    debUpdateConfirming = true;
+    try {
+      const answer = await dialog.showMessageBox(window, {
+        type: "question", buttons: ["Cancel", "Update"], defaultId: 0, cancelId: 0,
+        title: "Update Blocktalk", message: "Ask an adult to approve the Blocktalk system update.",
+        detail: "Your system may request administrator authorization. Updates use your configured trusted software sources.",
+      });
+      if (answer.response !== 1) return debUpdater.status();
+      if (!isMainRequest(event)) throw new Error("Invalid update request.");
+      return await debUpdater.install();
+    } finally {
+      debUpdateConfirming = false;
+    }
+  });
+  ipcMain.handle("deb-update:cancel", async (event) => {
+    if (!isMainRequest(event) || !debUpdater) throw new Error("Invalid update request.");
+    return debUpdater.cancel();
   });
   ipcMain.handle("companion:local-diagnostic", async (event) => {
     if (!isMainRequest(event)) throw new Error("Invalid companion request.");
@@ -280,7 +339,12 @@ if (!app.requestSingleInstanceLock({ trustedOrigin })) {
     app.quit();
   });
   app.on("window-all-closed", () => app.quit());
-  app.on("before-quit", () => {
+  app.on("before-quit", (event) => {
+    if (debUpdater?.isInstalling()) {
+      preventQuitDuringUpdate(event);
+      return;
+    }
+    if (debUpdateTimer) clearInterval(debUpdateTimer);
     if (server) {
       server.close();
       server.closeAllConnections();

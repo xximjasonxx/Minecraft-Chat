@@ -21,8 +21,10 @@ on:
       - 'tsconfig.json'
       - 'vite.config.ts'
       - 'scripts/build-electron.mjs'
+      - 'scripts/apt-*.mjs'
       - 'scripts/desktop-release-inputs.mjs'
       - 'scripts/electron-*.cjs'
+      - 'scripts/publish-apt-repository.mjs'
       - 'scripts/publish-linux-update.mjs'
 
 permissions:
@@ -40,6 +42,7 @@ jobs:
     outputs:
       ready: ${{ steps.gate.outputs.ready }}
       attempt: ${{ steps.release.outputs.attempt }}
+      version: ${{ steps.release.outputs.version }}
     env:
       AZURE_STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
       AZURE_STORAGE_CONTAINER: ${{ vars.AZURE_STORAGE_CONTAINER }}
@@ -97,6 +100,66 @@ jobs:
           path: |
             release/*.AppImage
             release/blocktalk-update-public.pem
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  build-deb:
+    needs: build
+    if: needs.build.outputs.ready == 'true' && vars.ENABLE_UBUNTU_DEB_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      UPDATE_MINIMUM_VERSION: ${{ vars.UPDATE_MINIMUM_VERSION }}
+      BLOCKTALK_TRUSTED_BACKEND_ORIGIN: ${{ vars.BLOCKTALK_TRUSTED_BACKEND_ORIGIN }}
+    steps:
+      - name: Checkout the build revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Prepare build public key
+        env:
+          BUILD_RUN_ATTEMPT: ${{ needs.build.outputs.attempt }}
+          BLOCKTALK_UPDATE_PUBLIC_KEY: ${{ vars.BLOCKTALK_UPDATE_PUBLIC_KEY }}
+          BLOCKTALK_UPDATE_PUBLIC_KEY_FILE: ${{ runner.temp }}/blocktalk-update-public.pem
+        run: node scripts/publish-linux-update.mjs prepare
+
+      - name: Build versioned Ubuntu package
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          BLOCKTALK_UPDATE_PUBLIC_KEY_FILE: ${{ runner.temp }}/blocktalk-update-public.pem
+        run: |
+          npm ci
+          npm run electron:prepare
+          # Fail closed if a newer hosted runner produces a companion that cannot run on 22.04.
+          docker run --rm --network none \
+            --mount "type=bind,source=$PWD/native-host/target/release/blocktalk-minecraft-guardian,target=/guardian,readonly" \
+            ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f /guardian </dev/null
+          npx --no-install electron-builder --linux deb --x64 --publish never \
+            "-c.extraMetadata.version=$RELEASE_VERSION" \
+            "-c.deb.packageName=blocktalk-desktop" \
+            "-c.deb.maintainer=Blocktalk" \
+            "-c.deb.synopsis=Blocktalk desktop chat" \
+            "-c.deb.description=Blocktalk desktop chat application." \
+            "-c.extraMetadata.homepage=https://github.com/xximjasonxx/Minecraft-Chat" \
+            "-c.artifactName=blocktalk-v${RELEASE_VERSION%.0}.deb"
+          dpkg-deb --fsys-tarfile "release/blocktalk-v${RELEASE_VERSION%.0}.deb" |
+            tar -xOf - ./opt/Blocktalk/resources/bin/blocktalk-minecraft-guardian |
+            cmp - native-host/target/release/blocktalk-minecraft-guardian
+
+      - name: Transfer Ubuntu package to isolated publisher
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-deb-${{ needs.build.outputs.attempt }}
+          path: release/*.deb
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
@@ -166,3 +229,74 @@ jobs:
           BUILD_RUN_ATTEMPT: ${{ needs.build.outputs.attempt }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/publish-linux-update.mjs publish
+
+  publish-deb:
+    needs: [build, build-deb, publish]
+    if: needs.build.outputs.ready == 'true' && vars.ENABLE_UBUNTU_DEB_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment: blocktalk-apt-release
+    timeout-minutes: 60
+    concurrency:
+      group: linux-apt-stable
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ENABLE_UBUNTU_DEB_PUBLISH: ${{ vars.ENABLE_UBUNTU_DEB_PUBLISH }}
+      AZURE_STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
+      AZURE_STORAGE_CONTAINER: ${{ vars.AZURE_STORAGE_CONTAINER }}
+      BLOCKTALK_UPDATE_PUBLIC_KEY: ${{ vars.BLOCKTALK_UPDATE_PUBLIC_KEY }}
+      BLOCKTALK_APT_PUBLIC_KEY: ${{ vars.BLOCKTALK_APT_PUBLIC_KEY }}
+      BLOCKTALK_APT_TRUSTED_FINGERPRINTS: ${{ vars.BLOCKTALK_APT_TRUSTED_FINGERPRINTS }}
+      BLOCKTALK_APT_SIGNING_SUBKEY_FINGERPRINT: ${{ vars.BLOCKTALK_APT_SIGNING_SUBKEY_FINGERPRINT }}
+      BLOCKTALK_APT_ALLOW_BOOTSTRAP: ${{ vars.BLOCKTALK_APT_ALLOW_BOOTSTRAP }}
+    steps:
+      - name: Check APT release configuration
+        env:
+          APT_CLIENT_ID: ${{ secrets.AZURE_APT_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          APT_SIGNING_KEY: ${{ secrets.BLOCKTALK_APT_SIGNING_KEY }}
+          APT_SIGNING_PASSPHRASE: ${{ secrets.BLOCKTALK_APT_SIGNING_PASSPHRASE }}
+        run: |
+          node -e 'for (const name of ["AZURE_STORAGE_ACCOUNT","AZURE_STORAGE_CONTAINER","BLOCKTALK_UPDATE_PUBLIC_KEY","BLOCKTALK_APT_PUBLIC_KEY","BLOCKTALK_APT_TRUSTED_FINGERPRINTS","BLOCKTALK_APT_SIGNING_SUBKEY_FINGERPRINT","APT_CLIENT_ID","AZURE_TENANT_ID","APT_SIGNING_KEY","APT_SIGNING_PASSPHRASE"]) if (!process.env[name]) throw new Error(`Missing ${name}.`);'
+
+      - name: Checkout current publisher
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Verify release inputs against current main
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/publish-linux-update.mjs check
+
+      - name: Download built Ubuntu package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-deb-${{ needs.build.outputs.attempt }}
+          path: release
+          digest-mismatch: error
+
+      - name: Azure OIDC login
+        uses: azure/login@8216e11d8cd9b42fe925c852af8e76311ff067ac # v2
+        with:
+          client-id: ${{ secrets.AZURE_APT_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Sign and publish APT repository
+        env:
+          BLOCKTALK_APT_SIGNING_KEY: ${{ secrets.BLOCKTALK_APT_SIGNING_KEY }}
+          BLOCKTALK_APT_SIGNING_PASSPHRASE: ${{ secrets.BLOCKTALK_APT_SIGNING_PASSPHRASE }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          BUILD_RUN_ATTEMPT: ${{ needs.build.outputs.attempt }}
+        run: node scripts/publish-apt-repository.mjs publish
