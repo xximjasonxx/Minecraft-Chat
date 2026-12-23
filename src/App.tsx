@@ -5,6 +5,7 @@ import { isLocalDiagnosticPrompt } from "./local-diagnostic";
 import { localModInventoryReply } from "./mod-inventory";
 import type { ChatModInstall } from "./chat-mod-install";
 import { localChatIntent } from "./local-chat";
+import { MessageContent } from "./MessageContent";
 import type { Conversation, ModProject, Role, SessionData } from "./types";
 
 type View = "chat" | "mods" | "settings";
@@ -957,7 +958,7 @@ function App() {
                       <Avatar role={message.role === "assistant" ? "assistant" : "child"} small />
                       <div className="message-body">
                         <div className="message-meta"><strong>{message.role === "assistant" ? "Blocktalk" : greetingName}</strong><time>{new Date(message.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time></div>
-                        <p>{message.content || (busy ? <span className="typing-indicator"><i /><i /><i /></span> : "")}</p>
+                        <MessageContent message={message} busy={busy} />
                         {message.role === "assistant" && message.kind === "clarification" && message.choices && (
                           <div className="clarification-choices">
                             {message.choices.map((choice) => <button key={choice} onClick={() => void sendMessage(choice)} disabled={busy}>{choice}<span>→</span></button>)}

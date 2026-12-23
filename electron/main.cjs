@@ -204,7 +204,21 @@ async function start() {
       session: appSession,
     },
   });
-  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    if (!/^https?:\/\//i.test(url) || /[\u0000-\u0020\u007f]/.test(url) || !URL.canParse(url)) return { action: "deny" };
+    const link = new URL(url);
+    if (link.username || link.password) return { action: "deny" };
+    void dialog.showMessageBox(window, {
+      type: "question", buttons: ["Cancel", "Open link"], defaultId: 0, cancelId: 0,
+      message: "Open this link in your browser?",
+      detail: `AI responses can contain incorrect or unsafe links. Check the address before continuing.\n\n${link.href}`,
+    }).then(({ response }) => {
+      if (response === 1) return shell.openExternal(link.href);
+    }).catch(() => {
+      dialog.showErrorBox("Could not open link", "The link could not be opened in your browser.");
+    });
+    return { action: "deny" };
+  });
   window.webContents.on("will-navigate", (event, url) => {
     if (new URL(url).origin !== origin) event.preventDefault();
   });
