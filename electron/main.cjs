@@ -12,6 +12,7 @@ const { proposedFixtureWrite, runFixtureWrite } = require("./fixture.cjs");
 const { createLocalDiagnostic } = require("./local-diagnostic.cjs");
 const { listLocalMods } = require("./mod-inventory.cjs");
 const { createModActions } = require("./mod-actions.cjs");
+const { createModInstaller, searchModrinth } = require("./mod-install.cjs");
 
 let server;
 let window;
@@ -90,6 +91,21 @@ async function start() {
         cancelId: 0,
         message: `${action === "disable" ? "Disable" : "Enable"} ${name}?`,
         detail: `Close Minecraft first. In ${JSON.stringify(folder)}, rename ${name} to ${action === "disable" ? `${name}.disabled` : name.slice(0, -".disabled".length)}. Session approval ends when Blocktalk closes. Always allow persists until revoked in Settings and applies only while this folder is selected. Approval covers only enabling and disabling existing mods, not other commands.`,
+      });
+      return ["cancel", "once", "session", "app"][answer.response] ?? "cancel";
+    },
+  });
+  const modInstaller = createModInstaller({
+    folderStore: minecraftFolder,
+    approvalFile: join(app.getPath("userData"), "mod-install-approval.json"),
+    confirm: async (plan) => {
+      const answer = await dialog.showMessageBox(window, {
+        type: "warning",
+        buttons: ["Cancel", "Approve once", "Allow for this session", "Always allow for this folder"],
+        defaultId: 0,
+        cancelId: 0,
+        message: `Install ${plan.title} ${plan.versionNumber}?`,
+        detail: `Close Minecraft first. Download ${plan.filename} from Modrinth for ${plan.loader}, Minecraft ${plan.gameVersion}, and place it in ${JSON.stringify(plan.folder)}/mods. Mods contain executable code when Minecraft loads them; a checksum does not prove safety. Session approval ends when Blocktalk closes. Always allow persists until revoked and applies only to Modrinth installations for this folder. It does not allow commands or sharing local files.`,
       });
       return ["cancel", "once", "session", "app"][answer.response] ?? "cancel";
     },
@@ -209,6 +225,22 @@ async function start() {
   ipcMain.handle("minecraft:revoke-mod-actions", async (event) => {
     if (!isMainRequest(event)) throw new Error("Invalid Minecraft mod action request.");
     return modActions.revoke();
+  });
+  ipcMain.handle("minecraft:install-mod", async (event, projectId, loader, version) => {
+    if (!isMainRequest(event)) throw new Error("Invalid Minecraft mod installation request.");
+    return modInstaller.install(projectId, loader, version);
+  });
+  ipcMain.handle("minecraft:search-mods", async (event, query, loader, version) => {
+    if (!isMainRequest(event)) throw new Error("Invalid Minecraft mod search request.");
+    return searchModrinth(query, loader, version);
+  });
+  ipcMain.handle("minecraft:mod-install-scope", async (event) => {
+    if (!isMainRequest(event)) throw new Error("Invalid Minecraft mod installation request.");
+    return modInstaller.scope();
+  });
+  ipcMain.handle("minecraft:revoke-mod-install", async (event) => {
+    if (!isMainRequest(event)) throw new Error("Invalid Minecraft mod installation request.");
+    return modInstaller.revoke();
   });
   ipcMain.handle("minecraft:choose-folder", async (event) => {
     if (!isMainRequest(event)) throw new Error("Invalid Minecraft folder request.");

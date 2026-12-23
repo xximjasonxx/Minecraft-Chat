@@ -3,10 +3,10 @@ import { test } from "node:test";
 import { isModInventoryPrompt, localModInventoryReply } from "./mod-inventory.ts";
 
 test("recognizes local inventory requests without treating installation or other questions as inventory", () => {
-  for (const prompt of ["list out my sons mods", "Can you list my son's mods?", "What mods do I have installed?", "show me my installed Minecraft mods", "what mods are installed?"]) {
+  for (const prompt of ["list out my sons mods", "Can you list my son's mods?", "What mods do I have installed?", "show me my installed Minecraft mods", "what mods are installed?", "list the mods I have installed for minecraft", "List the mods I have installed in Minecraft.", "Can you show me all my mods for Minecraft?", "Which mods do I have installed on Minecraft Java?", "Can you tell me what mods I have installed?"]) {
     assert.equal(isModInventoryPrompt(prompt), true, prompt);
   }
-  for (const prompt of ["find mods", "install my mods", "list my mods and delete them", "what mods should I install?", "list my worlds"]) {
+  for (const prompt of ["find mods", "install my mods", "list my mods and delete them", "list my mods and delete them for minecraft", "what mods should I install?", "list my worlds"]) {
     assert.equal(isModInventoryPrompt(prompt), false, prompt);
   }
 });

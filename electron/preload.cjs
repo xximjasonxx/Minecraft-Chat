@@ -8,6 +8,10 @@ contextBridge.exposeInMainWorld("blocktalkDesktop", {
   changeMod: (action, name) => ipcRenderer.invoke("minecraft:mod-action", action, name),
   modActionScope: () => ipcRenderer.invoke("minecraft:mod-action-scope"),
   revokeModActions: () => ipcRenderer.invoke("minecraft:revoke-mod-actions"),
+  installMod: (projectId, loader, version) => ipcRenderer.invoke("minecraft:install-mod", projectId, loader, version),
+  searchMods: (query, loader, version) => ipcRenderer.invoke("minecraft:search-mods", query, loader, version),
+  modInstallScope: () => ipcRenderer.invoke("minecraft:mod-install-scope"),
+  revokeModInstall: () => ipcRenderer.invoke("minecraft:revoke-mod-install"),
   chooseMinecraftFolder: () => ipcRenderer.invoke("minecraft:choose-folder"),
   runFixtureWrite: () => ipcRenderer.invoke("fixture:write"),
 });
