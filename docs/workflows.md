@@ -132,3 +132,82 @@ The separate, unmerged app-hosted installer introduces an
 `UPDATE_SIGNING_PUBLIC_KEY` setting; this workflow will refuse to apply while
 that unsupported setting is present until its infrastructure changes are
 integrated.
+
+## Staging backend image rollout
+
+This is an application-only rollout for `ca-blocktalk-stg-6170` in
+`rg-minecraft-chat-app`. It does not run Bicep, change permissions or runtime
+settings, or publish desktop downloads. It has no schema migration. Use the
+existing approved Azure subscription, Entra sign-in, and image-push/app-update
+permissions; stop if any are missing. Allow for a brief interruption if a new
+revision cannot become ready. Coordinate with the release owner so no other
+operator pushes this release tag or updates the app during the rollout.
+
+1. **Approve and verify the source.** Use a clean checkout at the reviewed,
+   merged `main` SHA and confirm it against GitHub immediately before building
+   and again before rollout. Compare the candidate to the last deployed
+   source from the release record; stop on unexpected changes or missing
+   provenance. Run `npm ci`, `npm test`, `npm run build`, then
+   `node --test infra/stage-build-context.test.mjs` with working Linux/amd64
+   Docker support. This last test builds the allowlisted image and verifies
+   Azure-mode startup and unauthenticated access denial without network access.
+2. **Capture the baseline.** Verify the subscription and app resource ID with
+   `az account show` and `az containerapp show`. Record the current healthy
+   revision, immutable image reference, hostname and health baseline. Confirm
+   Single revision mode and 100% latest-revision traffic, and that
+   `crblocktalkstg6170.azurecr.io` is the app's existing registry. Securely
+   compare the before/after app configuration, identity and template, excluding
+   the container image and revision suffix; do not print environment or secret
+   values. Keep the current image digest available in ACR for rollback.
+3. **Build and push only the approved image.** Run
+   `az acr repository show --name crblocktalkstg6170 --image "blocktalk:<full-main-sha>"`.
+   Proceed only if ACR explicitly reports the image is not found; permission
+   or network errors are not evidence of an unused tag. Authenticate with
+   `az acr login --name crblocktalkstg6170` (no registry admin credentials).
+   From the verified checkout, build using the same staged input and pinned
+   Dockerfile tested above:
+
+   ```sh
+   commit="$(git rev-parse HEAD)"
+   context="$(node infra/stage-build-context.mjs)"
+   tag="crblocktalkstg6170.azurecr.io/blocktalk:$commit"
+   docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$commit" \
+     --tag "$tag" "$context"
+   docker push "$tag"
+   az acr repository show --name crblocktalkstg6170 --image "blocktalk:$commit" \
+     --query digest --output tsv
+   ```
+
+   Remove the isolated temporary context after the build. Verify the digest
+   reported by ACR matches the push and record it with the Git SHA and tag.
+   Never deploy the mutable tag. Stop if the tag already exists, the digest
+   cannot be verified, or staging changed since preflight.
+4. **Roll only the image.** With the exact verified ACR digest in `digest`
+   and a unique lowercase revision suffix in `suffix`, run:
+
+   ```sh
+   az containerapp update --resource-group rg-minecraft-chat-app \
+     --name ca-blocktalk-stg-6170 --container-name blocktalk \
+     --image "crblocktalkstg6170.azurecr.io/blocktalk@$digest" \
+     --revision-suffix "$suffix" --query properties.latestRevisionName --output tsv
+   ```
+
+   Do not supply env, registry, secrets, identity, ingress, traffic, or scale
+   flags. Do not retry blindly on an uncertain response; inspect revisions.
+5. **Verify and monitor.** Confirm the new revision is healthy, latest-ready,
+   and serving 100% at the same HTTPS hostname with the expected digest.
+   Compare the saved configuration, verify `/api/health`, `/api/auth/config`,
+   and unauthenticated `/api/bootstrap` (401). If an approved test identity
+   is available, check first-prompt title persistence and synthetic folder
+   context without sending real paths or command output. Check error rates,
+   restarts and latency against baseline for at least 15 minutes. Record the
+   release SHA, digest, serving and rollback revisions, and results.
+
+**Rollback:** If readiness, health, configuration or post-rollout checks fail,
+inspect traffic and the last ready revision first; in Single mode the prior
+revision continues serving until the new one is ready. If rollback is needed,
+repeat the image-only update with the recorded prior digest and a fresh
+rollback suffix. Do not change revision mode or recreate the app. Verify the
+rollback revision serves the prior image, the original hostname and health
+are restored, and settings are unchanged. Report the reason and outcome to
+the release owner.
