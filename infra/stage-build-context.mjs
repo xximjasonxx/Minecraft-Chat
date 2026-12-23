@@ -10,7 +10,7 @@ if (bundle.length !== 2 || !bundle.some((entry) => /^index-[\w-]+\.js$/.test(ent
   throw new Error("Expected the Blocktalk JS and CSS bundles. Rebuild the web app before staging.");
 }
 
-const serverFiles = ["auth", "client-version", "device-auth", "identity", "index", "mods", "store", "types", "updates"];
+const serverFiles = ["auth", "chat-context", "client-version", "device-auth", "identity", "index", "mods", "store", "types", "updates"];
 const files = [
   ["infra/Dockerfile", "Dockerfile"],
   ["infra/.dockerignore", ".dockerignore"],
