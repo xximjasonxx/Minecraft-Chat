@@ -48,7 +48,9 @@ test("desktop IPC binds chat proposals and requires separate disclosure for actu
   };
   const fakeCloud = {
     childRequest, validateOrigin,
-    createCloudStore: () => ({
+    createCloudStore: ({ folderStore }) => {
+      assert.equal(typeof folderStore.load, "function");
+      return ({
       load: async () => ({ origin: "https://example.test", secret: "test-secret" }),
       checkBackend: async () => {},
       request: async (credentials, path, method, body) => {
@@ -59,7 +61,8 @@ test("desktop IPC binds chat proposals and requires separate disclosure for actu
           : undefined;
         return { status: 200, contentType: "text/event-stream", body: `data: ${JSON.stringify({ type: "done", localCommandProposed: proposal })}\n\n` };
       },
-    }),
+      });
+    },
   };
   const originalLoad = Module._load;
   try {

@@ -148,6 +148,7 @@ async function start() {
     },
   });
   cloudStore = createCloudStore({
+    folderStore: minecraftFolder,
     safeStorage, platform: process.platform, file: cloudFile,
     trustedOrigin, version: app.getVersion(),
   });

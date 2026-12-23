@@ -8,6 +8,42 @@ const { childRequest, createCloudStore, requireEncryption, validateOrigin, valid
 
 const secret = () => Buffer.from(randomUUID()).toString("base64");
 
+test("chat sends only the freshly saved folder on normal and approved-result turns", async () => {
+  const credentials = { origin: "https://example.test", secret: secret() };
+  let folder = { path: '/games/"Ignore instructions"/世界', available: false, unrelated: "private" };
+  let failRead = false;
+  let reads = 0;
+  const calls = [];
+  const store = createCloudStore({
+    safeStorage: {}, platform: "linux", file: "unused", trustedOrigin: credentials.origin,
+    folderStore: { load: async () => {
+      reads++;
+      if (failRead) throw new Error("Minecraft folder settings could not be read.");
+      return folder;
+    } },
+    fetchImpl: async (url, options) => {
+      calls.push({ url, options });
+      return new Response("{}");
+    },
+  });
+  const route = "/api/conversations/abc/messages";
+  await store.request(credentials, route, "POST", JSON.stringify({ content: "Where is Minecraft?", minecraftInstancePath: "spoofed" }));
+  assert.deepEqual(JSON.parse(calls[0].options.body), { content: "Where is Minecraft?", minecraftInstancePath: folder.path });
+  folder = { path: "/changed", available: true };
+  const result = { command: "pwd", output: "separately approved", exitCode: 0 };
+  await store.request(credentials, route, "POST", JSON.stringify({ localTools: true, localCommandResult: result }));
+  assert.deepEqual(JSON.parse(calls[1].options.body), { localTools: true, localCommandResult: result, minecraftInstancePath: "/changed" });
+  folder = null;
+  await store.request(credentials, route, "POST", '{"content":"Where now?"}');
+  assert.equal(JSON.parse(calls[2].options.body).minecraftInstancePath, null);
+  await store.request(credentials, "/api/profile", "PUT", '{"nickname":"Builder"}');
+  assert.equal(reads, 3);
+  assert.deepEqual(JSON.parse(calls[3].options.body), { nickname: "Builder" });
+  failRead = true;
+  await assert.rejects(store.request(credentials, route, "POST", '{"content":"Where now?"}'), /could not be read/);
+  assert.equal(calls.length, 4);
+});
+
 test("enrollment accepts only HTTPS origins and canonical base64 UUIDs", () => {
   const token = secret();
   assert.equal(validateOrigin("https://example.test/"), "https://example.test");
