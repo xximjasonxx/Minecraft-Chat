@@ -1066,7 +1066,7 @@ function App() {
               <section className="settings-card wide-card">
                 <div className="card-kicker"><span className="card-icon">▦</span> MINECRAFT FOLDER</div>
                 <h2>Minecraft location</h2>
-                <p>Choose your Java Minecraft instance folder. The location stays on this device. When asked to list your mods, Blocktalk reads only filenames in its mods directory and displays them locally. Selecting it does not install mods or allow changes to your files.</p>
+                <p>Choose your Java Minecraft instance folder. Each online chat turn sends the saved folder path and nickname to the backend and AI model, so Blocktalk can answer questions about your settings. Desktop chat uses this device's saved folder; browser chat uses the family's folder saved on the backend, if configured. Paths may contain your device username. Listing mods still displays filenames only locally. Selecting a folder does not install mods, approve commands, or share command output.</p>
                 {window.blocktalkDesktop ? <>
                   <p role="status">{folderReadError ? "Saved folder could not be read. Choose a folder to replace it." : minecraftFolder
                     ? `${minecraftFolder.path}${minecraftFolder.available ? "" : " (folder not available)"}`
@@ -1106,7 +1106,7 @@ function App() {
                 <div className="card-kicker"><span className="card-icon">◈</span> YOUR PREFERENCES</div>
                 <form className="preferences-form" onSubmit={(event) => void savePreferences(event)}>
                   <label htmlFor="nickname">What should Blocktalk call you?</label>
-                  <p>Pick a nickname, not your full name or other personal details.</p>
+                  <p>Pick a nickname, not your full name or other personal details. Your saved nickname is included with online chat turns sent to the backend and AI model.</p>
                   <input id="nickname" value={nicknameDraft} onChange={(event) => setNicknameDraft(event.target.value.slice(0, 20))} maxLength={20} required />
                   <label htmlFor="theme">Theme</label>
                   <select id="theme" value={themeDraft} onChange={(event) => setThemeDraft(event.target.value === "light" ? "light" : "dark")}>

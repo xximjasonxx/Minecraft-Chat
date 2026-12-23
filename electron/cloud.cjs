@@ -103,7 +103,7 @@ function childRequest(path, method, body) {
   return `${route}${url.search}`;
 }
 
-function createCloudStore({ safeStorage, platform, file, trustedOrigin, version = "0.0.0", fetchImpl = fetch }) {
+function createCloudStore({ safeStorage, platform, file, trustedOrigin, folderStore, version = "0.0.0", fetchImpl = fetch }) {
   function configuredOrigin() {
     if (!trustedOrigin) throw new Error("A verified backend origin must be configured before cloud access.");
     return validateOrigin(trustedOrigin);
@@ -167,6 +167,17 @@ function createCloudStore({ safeStorage, platform, file, trustedOrigin, version 
   async function request(credentials, path, method, body) {
     requireTrustedOrigin(validateOrigin(credentials.origin));
     const route = childRequest(path, method, body);
+    if (folderStore && method === "POST" && /^\/api\/conversations\/[A-Za-z0-9_-]+\/messages$/.test(route)) {
+      let payload;
+      try {
+        payload = JSON.parse(body);
+        if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error();
+      } catch {
+        throw new Error("Invalid chat request.");
+      }
+      const folder = await folderStore.load();
+      body = JSON.stringify({ ...payload, minecraftInstancePath: folder?.path ?? null });
+    }
     if ((body && body.includes(credentials.secret))
       || [...new URL(route, credentials.origin).searchParams.values()].some((value) => value.includes(credentials.secret))) {
       throw new Error("The cloud request contains a credential.");
