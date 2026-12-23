@@ -4,7 +4,7 @@ const { join } = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { getCompanionStatus } = require("./companion.cjs");
 const { createMinecraftFolderStore } = require("./minecraft-folder.cjs");
-const { createCloudStore } = require("./cloud.cjs");
+const { childRequest, createCloudStore } = require("./cloud.cjs");
 const { createLinuxUpdateChecker } = require("./linux-updater.cjs");
 const { createUpdateController } = require("./update-controller.cjs");
 const { getTrustedOrigin, getTrustedDownloadOrigin } = require("./trusted-origin.cjs");
@@ -13,6 +13,8 @@ const { createLocalDiagnostic } = require("./local-diagnostic.cjs");
 const { listLocalMods } = require("./mod-inventory.cjs");
 const { createModActions } = require("./mod-actions.cjs");
 const { createModInstaller, searchModrinth } = require("./mod-install.cjs");
+const { createLocalCli } = require("./local-cli.cjs");
+const { createLocalCliAgent } = require("./local-cli-agent.cjs");
 
 let server;
 let window;
@@ -23,6 +25,7 @@ let cloudError;
 let changingCloudAccess = false;
 let fixtureProposed = false;
 let latestChatRequest = null;
+let localCliAgent;
 let fixtureRunning = false;
 let selectingMinecraftFolder = false;
 let trustedOrigin;
@@ -55,6 +58,7 @@ function isMainRequest(event) {
 async function loadCloud() {
   fixtureProposed = false;
   latestChatRequest = null;
+  localCliAgent?.clear();
   cloudCredentials = null;
   cloudError = null;
   try {
@@ -108,6 +112,39 @@ async function start() {
         detail: `Close Minecraft first. Download ${plan.filename} from Modrinth for ${plan.loader}, Minecraft ${plan.gameVersion}, and place it in ${JSON.stringify(plan.folder)}/mods. Mods contain executable code when Minecraft loads them; a checksum does not prove safety. Session approval ends when Blocktalk closes. Always allow persists until revoked and applies only to Modrinth installations for this folder. It does not allow commands or sharing local files.`,
       });
       return ["cancel", "once", "session", "app"][answer.response] ?? "cancel";
+    },
+  });
+  const localCli = createLocalCli({
+    folderStore: minecraftFolder,
+    approvalFile: join(app.getPath("userData"), "local-cli-approval.json"),
+    confirmCommand: async ({ command, explanation, folder }) => {
+      const answer = await dialog.showMessageBox(window, {
+        type: "warning",
+        buttons: ["Cancel", "Approve once", "Allow for this session", "Always allow for this folder"],
+        defaultId: 0,
+        cancelId: 0,
+        message: "Run this local command?",
+        detail: `Starts in ${JSON.stringify(folder)}. This folder is NOT a security boundary: commands have your laptop user's permissions and can read, change, delete, or send other files over the network. A command may disclose data independently of Blocktalk's output-sharing approval. Background processes may keep running after the command finishes or approval is revoked.\n\nCommand: ${JSON.stringify(command)}\nReason: ${explanation}\n\nSession approval ends when Blocktalk closes. Always allow permits future proposed commands for this folder until revoked in Settings.`,
+      });
+      return ["cancel", "once", "session", "app"][answer.response] ?? "cancel";
+    },
+    confirmDisclosure: async ({ command, sharedOutput, exitCode, truncated, timedOut }) => {
+      const answer = await dialog.showMessageBox(window, {
+        type: "warning",
+        buttons: ["Do not share", "Share once", "Allow for this session", "Always allow for this folder"],
+        defaultId: 0,
+        cancelId: 0,
+        message: "Send this command result to the backend and AI model?",
+        detail: `Output can contain private files, credentials, or other sensitive information. This permission only controls what Blocktalk sends; commands themselves can use the network without it.\n\nCommand: ${JSON.stringify(command)}\nExit code: ${exitCode ?? "not available"}${truncated ? "\nOutput was truncated." : ""}${timedOut ? "\nCommand timed out." : ""}\n\nData to send:\n${JSON.stringify(sharedOutput)}\n\nSession approval ends when Blocktalk closes. Always allow applies to future command results for this folder until revoked in Settings.`,
+      });
+      return ["cancel", "once", "session", "app"][answer.response] ?? "cancel";
+    },
+  });
+  localCliAgent = createLocalCliAgent({
+    cli: localCli,
+    request: (path, method, body) => {
+      if (!cloudCredentials || cloudError) throw new Error("Cloud access is unavailable.");
+      return cloudStore.request(cloudCredentials, path, method, body);
     },
   });
   cloudStore = createCloudStore({
@@ -256,6 +293,22 @@ async function start() {
       selectingMinecraftFolder = false;
     }
   });
+  ipcMain.handle("local-cli:scope", async (event, kind) => {
+    if (!isMainRequest(event)) throw new Error("Invalid local command request.");
+    return localCli.scope(kind);
+  });
+  ipcMain.handle("local-cli:revoke", async (event, kind) => {
+    if (!isMainRequest(event)) throw new Error("Invalid local command request.");
+    return localCli.revoke(kind);
+  });
+  ipcMain.handle("local-cli:run", async (event, conversationId) => {
+    if (!isMainRequest(event)) throw new Error("Invalid local command request.");
+    return localCliAgent.run(conversationId);
+  });
+  ipcMain.handle("local-cli:share", async (event, conversationId, id) => {
+    if (!isMainRequest(event)) throw new Error("Invalid local command request.");
+    return localCliAgent.share(conversationId, id);
+  });
   ipcMain.handle("cloud:status", (event) => {
     if (!isMainRequest(event)) throw new Error("Invalid cloud request.");
     if (cloudError) return { mode: "error", message: cloudError };
@@ -263,15 +316,35 @@ async function start() {
   });
   ipcMain.handle("cloud:request", async (event, path, method, body) => {
     if (!isMainRequest(event) || !cloudCredentials || cloudError) throw new Error("Cloud access is unavailable.");
-    const isChat = method === "POST" && typeof path === "string" && /^\/api\/conversations\/[a-f0-9-]{36}\/messages$/i.test(path);
+    const route = childRequest(path, method, body);
+    const isChat = method === "POST" && /^\/api\/conversations\/[a-f0-9-]{36}\/messages$/i.test(route);
+    const changesConversation = (route === "/api/conversations" && ["POST", "DELETE"].includes(method))
+      || (/^\/api\/conversations\/[a-f0-9-]{36}$/i.test(route) && ["GET", "DELETE"].includes(method));
+    if (changesConversation) {
+      latestChatRequest = null;
+      fixtureProposed = false;
+      localCliAgent.clear();
+    }
     const chatRequest = isChat ? Symbol("chat request") : null;
     if (chatRequest) {
+      if (typeof body !== "string") throw new Error("Invalid chat request.");
+      let payload;
+      try {
+        payload = JSON.parse(body);
+      } catch {
+        throw new Error("Invalid chat request.");
+      }
+      if (payload && Object.hasOwn(payload, "localCommandResult")) {
+        throw new Error("Local command output requires separate local approval.");
+      }
       latestChatRequest = chatRequest;
       fixtureProposed = false;
+      localCliAgent.clear();
     }
-    const response = await cloudStore.request(cloudCredentials, path, method, body);
+    const response = await cloudStore.request(cloudCredentials, route, method, body);
     if (chatRequest && chatRequest === latestChatRequest && isMainRequest(event)) {
       fixtureProposed = proposedFixtureWrite(body, response);
+      localCliAgent.register(route.split("/")[3], body, response);
     }
     return response;
   });

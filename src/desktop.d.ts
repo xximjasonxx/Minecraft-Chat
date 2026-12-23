@@ -12,6 +12,14 @@ interface Window {
     modInstallScope(): Promise<"ask" | "session" | "app">;
     revokeModInstall(): Promise<void>;
     chooseMinecraftFolder(): Promise<{ path: string; available: boolean } | null>;
+    localCommandScope(kind: "command" | "disclosure"): Promise<"ask" | "session" | "app">;
+    revokeLocalCommandScope(kind: "command" | "disclosure"): Promise<void>;
+    runLocalCommand(conversationId: string): Promise<
+      { status: "cancelled" } | { status: "completed"; id: string; command: string }
+    >;
+    shareLocalCommandResult(conversationId: string, id: string): Promise<
+      { status: "cancelled" } | { status: "shared"; response: { status: number; body: string; contentType: string } }
+    >;
     runFixtureWrite(): Promise<boolean>;
   };
 }
