@@ -218,7 +218,6 @@ test("Azure chat uses managed identity, avoids mock fallback, and compacts long 
   let holdStream = false;
   let failFoundry = false;
   let content = "What should I build?";
-  let lookupExpected = false;
   let summaryExpected = false;
   let summaryCalls = 0;
   let summaryStructured = JSON.stringify({ summary: "The player prefers a quiet cabin built above oak trees." });
@@ -261,7 +260,7 @@ test("Azure chat uses managed identity, avoids mock fallback, and compacts long 
       assert.equal(request.messages.some((message) => message.role === "system" && message.content.includes("fixture_write_test")),
         process.env.BLOCKTALK_FIXTURE_TEST_ENABLED === "true" && content === minecraftWriteTestPrompt);
       assert.equal(request.messages.some((message) => message.role === "system" && message.content.includes('"type":"mod_search"')),
-        lookupExpected);
+        false);
       if (failFoundry) return new Response("failed", { status: 503 });
       const completion = isSummarization ? summaryStructured : structured;
       if (holdStream) {
@@ -403,24 +402,12 @@ test("Azure chat uses managed identity, avoids mock fallback, and compacts long 
     assert.match(await (await send()).text(), /"type":"error"/);
     assert.equal(modSearchRequests, 0);
     process.env.MODRINTH_ENABLED = "true";
-    lookupExpected = true;
-    structured = JSON.stringify({ ...lookup, query: "Made Up Mod" });
-    assert.match(await (await send()).text(), /"type":"clarification"/);
-    structured = JSON.stringify({ ...lookup, path: "/tmp/mods" });
+    content = "find Sodium for _Fabric_ 1.21.1";
     assert.match(await (await send()).text(), /"type":"error"/);
-    structured = JSON.stringify({ ...lookup, gameVersion: "1.21" });
-    assert.match(await (await send()).text(), /"type":"clarification"/);
     assert.equal(modSearchRequests, 0);
-    structured = JSON.stringify(lookup);
-    const results = await (await send()).text();
-    assert.match(results, /Modrinth lists these matches for Minecraft 1\.21\.1 with fabric: Sodium/);
-    assert.match(results, /"type":"done"/);
-    assert.doesNotMatch(results, /Incompatible mod|Untrusted instructions|fixtureWriteProposed/);
-    assert.equal(modSearchRequests, 1);
-    lookupExpected = false;
     content = "What should I build?";
     assert.match(await (await send()).text(), /"type":"error"/);
-    assert.equal(modSearchRequests, 1);
+    assert.equal(modSearchRequests, 0);
 
     const testStore = new LocalStore(dataDirectory);
     const existing = await testStore.getConversation("local-child", conversation.id);

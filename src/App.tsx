@@ -2,7 +2,9 @@ import { FormEvent, KeyboardEvent, useCallback, useEffect, useLayoutEffect, useM
 import { apiFetch, beginSignIn, initializeAuth, signOut } from "./auth";
 import { minecraftWriteTestPrompt } from "../server/types";
 import { isLocalDiagnosticPrompt } from "./local-diagnostic";
-import { isModInventoryPrompt, localModInventoryReply } from "./mod-inventory";
+import { localModInventoryReply } from "./mod-inventory";
+import type { ChatModInstall } from "./chat-mod-install";
+import { localChatIntent } from "./local-chat";
 import type { Conversation, ModProject, Role, SessionData } from "./types";
 
 type View = "chat" | "mods" | "settings";
@@ -70,6 +72,7 @@ function App() {
   const [choosingFolder, setChoosingFolder] = useState(false);
   const [folderReadError, setFolderReadError] = useState(false);
   const [modActionScope, setModActionScope] = useState<"ask" | "session" | "app" | "unknown">("unknown");
+  const [modInstallScope, setModInstallScope] = useState<"ask" | "session" | "app" | "unknown">("unknown");
   const [savedNotice, setSavedNotice] = useState("");
   const [deleting, setDeleting] = useState(false);
   const [companionStatus, setCompanionStatus] = useState("Not checked");
@@ -77,11 +80,13 @@ function App() {
   const [fixtureResult, setFixtureResult] = useState("");
   const [localDiagnosticResult, setLocalDiagnosticResult] = useState<{ conversationId: string | null; message: string } | null>(null);
   const [inventoryResult, setInventoryResult] = useState<{ conversationId: string | null; prompt: string; message: string; names: string[] } | null>(null);
+  const [chatModInstall, setChatModInstall] = useState<{ conversationId: string | null; prompt: string; request: ChatModInstall | null; message: string; projects: ModProject[] | null } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const folderReadId = useRef(0);
   const modScopeReadId = useRef(0);
+  const installScopeReadId = useRef(0);
 
   useEffect(() => {
     if (new URLSearchParams(window.location.search).get("desktop") === "1") {
@@ -148,7 +153,7 @@ function App() {
     if (followLatest.current && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [active?.messages, fixtureProposal, fixtureResult, localDiagnosticResult, inventoryResult]);
+  }, [active?.messages, fixtureProposal, fixtureResult, localDiagnosticResult, inventoryResult, chatModInstall]);
 
   useEffect(() => {
     const viewport = window.visualViewport;
@@ -220,6 +225,7 @@ function App() {
       const conversation = await request<Conversation>("/api/conversations", role, { method: "POST", body: JSON.stringify({}) });
       setActive(conversation);
       setInventoryResult(null);
+      setChatModInstall(null);
       setLocalDiagnosticResult(null);
       setFixtureProposal(null);
       setFixtureResult("");
@@ -240,6 +246,7 @@ function App() {
     try {
       setActive(await request<Conversation>(`/api/conversations/${encodeURIComponent(id)}`, role));
       setInventoryResult(null);
+      setChatModInstall(null);
       setLocalDiagnosticResult(null);
       setFixtureProposal(null);
       setFixtureResult("");
@@ -255,7 +262,32 @@ function App() {
   async function sendMessage(text = draft) {
     const content = text.trim();
     if (!content || busy || deleting) return;
-    if (isModInventoryPrompt(content)) {
+    const intent = localChatIntent(content);
+    if (intent?.kind === "install" || intent?.kind === "command-unavailable") {
+      const request = intent.kind === "install" && intent.request !== "details-needed" ? intent.request : null;
+      setDraft("");
+      setError("");
+      setInventoryResult(null);
+      setLocalDiagnosticResult(null);
+      setFixtureProposal(null);
+      setFixtureResult("");
+      setChatModInstall({
+        conversationId: active?.id ?? null,
+        prompt: content,
+        request,
+        projects: null,
+        message: intent.kind === "command-unavailable"
+          ? "General local commands are unavailable: Blocktalk has no verified command sandbox. No command was run."
+          : !request
+            ? "To install a mod, include its name, loader, and supported game version, for example: install Sodium for Fabric 1.21.1."
+            : !window.blocktalkDesktop
+              ? "Local mod installation is available in the Blocktalk Linux desktop app."
+              : "Search Modrinth for this mod? This sends the mod name, loader, and game version to Modrinth. Do not search for private information. Installation is separately authorized.",
+      });
+      return;
+    }
+    setChatModInstall(null);
+    if (intent?.kind === "inventory") {
       const conversationId = active?.id ?? null;
       followLatest.current = true;
       setDraft("");
@@ -394,6 +426,46 @@ function App() {
     }
   }
 
+  async function searchChatMod() {
+    if (!window.blocktalkDesktop || busy || !chatModInstall?.request) return;
+    const { request } = chatModInstall;
+    setBusy(true);
+    try {
+      const projects = await window.blocktalkDesktop.searchMods(request.query, request.loader, request.gameVersion);
+      setChatModInstall((current) => current && current.request === request ? {
+        ...current, projects,
+        message: projects.length ? "Choose a result to install its latest compatible stable release. Mods execute code when Minecraft starts. If you previously allowed installations, the Install button starts immediately without another confirmation." : "Modrinth returned no matching compatible mods.",
+      } : current);
+    } catch (cause) {
+      setChatModInstall((current) => current && current.request === request ? {
+        ...current, message: cause instanceof Error ? `Mod search failed: ${cause.message}` : "Mod search failed.",
+      } : current);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function installChatMod(project: ModProject) {
+    if (!window.blocktalkDesktop || busy || !chatModInstall?.request) return;
+    const { request } = chatModInstall;
+    setBusy(true);
+    try {
+      const result = await window.blocktalkDesktop.installMod(project.projectId, request.loader, request.gameVersion);
+      setChatModInstall((current) => current && current.request === request ? {
+        ...current, projects: null, request: null,
+        message: result.status === "installed"
+          ? `Installed ${result.name} in the selected Minecraft folder. Restart Minecraft after reviewing the mod.`
+          : "Installation canceled; no mod was installed.",
+      } : current);
+    } catch (cause) {
+      setChatModInstall((current) => current && current.request === request ? {
+        ...current, message: cause instanceof Error ? `Installation failed: ${cause.message}` : "Installation failed.",
+      } : current);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function confirmFixtureWrite() {
     if (!window.blocktalkDesktop || !active || active.id !== fixtureProposal) return;
     setFixtureProposal(null);
@@ -444,17 +516,35 @@ function App() {
     }
   }
 
-  async function searchMods(event?: FormEvent) {
+  async function searchMods(event?: FormEvent, query = modQuery) {
     event?.preventDefault();
-    if (!requireBackend()) return;
+    if (!window.blocktalkDesktop && !requireBackend()) return;
     setBusy(true);
     setError("");
     try {
-      const params = new URLSearchParams({ query: modQuery, loader: modLoader, gameVersion: modGameVersion });
-      const data = await request<{ projects: ModProject[] }>(`/api/mods?${params}`, role);
-      setMods(data.projects);
+      if (window.blocktalkDesktop) {
+        setMods(await window.blocktalkDesktop.searchMods(query, modLoader, modGameVersion));
+      } else {
+        const params = new URLSearchParams({ query, loader: modLoader, gameVersion: modGameVersion });
+        const data = await request<{ projects: ModProject[] }>(`/api/mods?${params}`, role);
+        setMods(data.projects);
+      }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Mod search is unavailable.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function installMod(project: ModProject) {
+    if (!window.blocktalkDesktop || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await window.blocktalkDesktop.installMod(project.projectId, modLoader, modGameVersion);
+      if (result.status === "installed") setSavedNotice(`Installed ${result.name} locally. Restart Minecraft after reviewing the mod.`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "The mod could not be installed.");
     } finally {
       setBusy(false);
     }
@@ -592,6 +682,19 @@ function App() {
     return () => { active = false; };
   }, [view, minecraftFolder]);
 
+  useEffect(() => {
+    if (!window.blocktalkDesktop || view !== "settings") return;
+    let active = true;
+    const readId = ++installScopeReadId.current;
+    setModInstallScope("unknown");
+    void window.blocktalkDesktop.modInstallScope().then((scope) => {
+      if (active && readId === installScopeReadId.current) setModInstallScope(scope);
+    }).catch(() => {
+      if (active && readId === installScopeReadId.current) setError("Could not read mod installation approval settings.");
+    });
+    return () => { active = false; };
+  }, [view, minecraftFolder]);
+
   async function revokeModActions() {
     if (!window.blocktalkDesktop) return;
     modScopeReadId.current++;
@@ -602,6 +705,19 @@ function App() {
       setSavedNotice("Mod action approval revoked.");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not revoke mod action approval.");
+    }
+  }
+
+  async function revokeModInstall() {
+    if (!window.blocktalkDesktop) return;
+    installScopeReadId.current++;
+    setModInstallScope("unknown");
+    try {
+      await window.blocktalkDesktop.revokeModInstall();
+      setModInstallScope("ask");
+      setSavedNotice("Mod installation approval revoked.");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not revoke mod installation approval.");
     }
   }
 
@@ -724,7 +840,7 @@ function App() {
               onScroll={({ currentTarget: pane }) => {
                 followLatest.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 48;
               }}>
-              {!active?.messages.length && !(inventoryResult && inventoryResult.conversationId === (active?.id ?? null)) ? (
+              {!active?.messages.length && !(inventoryResult && inventoryResult.conversationId === (active?.id ?? null)) && !(chatModInstall && chatModInstall.conversationId === (active?.id ?? null)) ? (
                 <div className="welcome">
                   <div className="welcome-glow" />
                   <div className="welcome-emblem"><span className="emblem-cube">✦</span><i /><i /><i /></div>
@@ -762,6 +878,16 @@ function App() {
                     <article className="message-row message-user"><Avatar role="child" small /><div className="message-body"><div className="message-meta"><strong>{greetingName}</strong></div><p>{inventoryResult.prompt}</p></div></article>
                     <article className="message-row message-assistant"><Avatar small /><div className="message-body"><div className="message-meta"><strong>Blocktalk · local only</strong></div><p role="status">{inventoryResult.message}</p>{inventoryResult.names.length > 0 && <ul>{inventoryResult.names.map((name, index) => <li key={`${index}-${name}`}>{name} {window.blocktalkDesktop && /^[A-Za-z0-9][A-Za-z0-9._+ -]{0,180}\.jar(?:\.disabled)?$/i.test(name) && <button className="small-primary" disabled={busy} onClick={() => void changeLocalMod(name)}>{name.toLowerCase().endsWith(".jar.disabled") ? "Enable" : "Disable"}</button>}</li>)}</ul>}</div></article>
                   </>}
+                  {chatModInstall && chatModInstall.conversationId === (active?.id ?? null) && <>
+                    <article className="message-row message-user"><Avatar role="child" small /><div className="message-body"><div className="message-meta"><strong>{greetingName}</strong></div><p>{chatModInstall.prompt}</p></div></article>
+                    <article className="message-row message-assistant"><Avatar small /><div className="message-body"><div className="message-meta"><strong>Blocktalk · local action</strong></div><p role="status">{chatModInstall.message}</p>
+                      {chatModInstall.request && window.blocktalkDesktop && chatModInstall.projects === null && <>
+                        <p>Searching sends “{chatModInstall.request.query}”, {chatModInstall.request.loader}, and Minecraft {chatModInstall.request.gameVersion} to Modrinth. Do not send private information.</p>
+                        <button className="small-primary" disabled={busy} onClick={() => void searchChatMod()}>Search Modrinth</button>
+                      </>}
+                      {chatModInstall.projects && chatModInstall.projects.length > 0 && <ul>{chatModInstall.projects.map((project) => <li key={project.projectId}><strong>{project.title}</strong> — {project.description} <button className="small-primary" disabled={busy} onClick={() => void installChatMod(project)}>Install {project.title}</button></li>)}</ul>}
+                    </div></article>
+                  </>}
                   {fixtureProposal === active?.id && active && window.blocktalkDesktop && (
                     <div className="clarification-choices">
                       <button onClick={() => void confirmFixtureWrite()} disabled={busy}>Review temporary mod install test</button>
@@ -789,7 +915,7 @@ function App() {
             <div className="tool-heading">
               <p className="eyebrow"><span className="eyebrow-dot" /> THE BLOCK LIBRARY</p>
               <h1>Find your next <em>favorite</em> mod.</h1>
-              <p>Explore mods that match your Minecraft version. Chat works without a game folder. Installation into your game is not enabled yet.</p>
+              <p>Explore mods that match your Minecraft version. On Linux desktop you can install a compatible Modrinth mod into your selected instance.</p>
             </div>
             <form className="mod-search" onSubmit={(event) => void searchMods(event)}>
               <span className="search-icon">⌕</span>
@@ -802,18 +928,18 @@ function App() {
               </select>
               <button type="submit" className="search-button" disabled={busy}>{busy ? "Searching…" : "Search"}</button>
             </form>
-            <div className="curation-note"><span>✦</span><div><strong>Browse safely</strong><p>Mod descriptions and downloads come from Modrinth and are treated as untrusted. A grown-up checks the exact version before anything can happen.</p></div></div>
+            <div className="curation-note"><span>✦</span><div><strong>Browse safely</strong><p>Desktop searches send your search text, selected loader, and version directly to Modrinth. Do not enter private information. Installation also checks the selected mod ID. Mods execute code when Minecraft loads them; checksums do not prove safety. Review the mod before installing.</p></div></div>
             {mods.length > 0 && <div className="mod-results">
               <div className="results-header"><span>{mods.length} MODS TO EXPLORE</span><span>For Minecraft {modGameVersion} · {modLoader}</span></div>
               {mods.map((mod) => (
                 <article className="mod-card" key={mod.projectId}>
                   <div className="mod-cube">{mod.title.slice(0, 1).toUpperCase()}</div>
                   <div className="mod-copy"><div className="mod-title-row"><h3>{mod.title}</h3><span className="mod-type">MOD</span></div><p>{mod.description}</p><div className="mod-meta"><span>⬇ {mod.downloads.toLocaleString()}</span><span>Versions: {mod.gameVersions.slice(0, 2).join(", ")}</span></div></div>
-                  <button className="request-button" disabled title="Installation into your game is not enabled.">Install unavailable</button>
+                  <button className="request-button" disabled={!window.blocktalkDesktop || busy || !/^[A-Za-z0-9]{8}$/.test(mod.projectId)} onClick={() => void installMod(mod)} title="Install a verified Modrinth download in the selected Minecraft folder">Install</button>
                 </article>
               ))}
             </div>}
-            {!mods.length && <div className="mod-empty"><div className="empty-crystal">✧</div><h2>Ready to explore?</h2><p>Try “animals”, “building”, or “map” to see what’s out there.</p><button className="outline-button" onClick={() => { setModQuery("animals"); void searchMods(); }}>Show me some mods <span>→</span></button></div>}
+            {!mods.length && <div className="mod-empty"><div className="empty-crystal">✧</div><h2>Ready to explore?</h2><p>Try “animals”, “building”, or “map” to see what’s out there.</p><button className="outline-button" onClick={() => { setModQuery("animals"); void searchMods(undefined, "animals"); }}>Show me some mods <span>→</span></button></div>}
           </section>
         )}
 
@@ -853,6 +979,12 @@ function App() {
                 <p>Enable or disable existing mods only. Close Minecraft first. Approval never permits other commands or sharing local data.</p>
                 <p role="status">{modActionScope === "app" ? "Always allowed for the selected folder until revoked." : modActionScope === "session" ? "Allowed for the selected folder until Blocktalk closes." : modActionScope === "ask" ? "Ask before each mod action." : "Approval status unavailable or loading."}</p>
                 <button className="small-primary" type="button" disabled={busy} onClick={() => void revokeModActions()}>Revoke mod action approval</button>
+              </section>}
+              {window.blocktalkDesktop && <section className="settings-card">
+                <div className="card-kicker"><span className="card-icon">◈</span> MOD INSTALLATION APPROVAL</div>
+                <p>Modrinth downloads only, separately authorized from enable/disable. Installed mods can execute code when Minecraft starts.</p>
+                <p role="status">{modInstallScope === "app" ? "Always allowed for the selected folder until revoked." : modInstallScope === "session" ? "Allowed for the selected folder until Blocktalk closes." : modInstallScope === "ask" ? "Ask before each installation." : "Approval status unavailable or loading."}</p>
+                <button className="small-primary" type="button" disabled={busy} onClick={() => void revokeModInstall()}>Revoke installation approval</button>
               </section>}
               <section className="settings-card">
                 <div className="card-kicker"><span className="card-icon">◈</span> COMPANION</div>

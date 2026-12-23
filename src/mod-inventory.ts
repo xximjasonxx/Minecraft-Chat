@@ -3,13 +3,13 @@ export type ModInventory =
   | { status: "unsupported" | "settings-error" | "not-configured" | "folder-unavailable" | "mods-missing" | "mods-inaccessible" };
 
 export function isModInventoryPrompt(value: string): boolean {
-  const text = value.trim().replace(/[.!?]+$/, "");
+  const text = value.trim().replace(/[.!?]+$/, "").replace(/\s+(?:for|in|on)\s+minecraft(?:\s+java)?$/i, "");
   const possessive = "(?:my|our|the|my (?:son|child)(?:'s|’s|s)?)";
   const subject = "(?:mods|modifications)";
-  const verbs = "(?:list(?: out)?|show(?: me)?|tell me|what are)";
+  const verbs = "(?:list(?: out)?|show(?: me)?|tell me|what are|which are)";
   return new RegExp(`^(?:(?:please|can you|could you|would you)\\s+)*${verbs}\\s+(?:(?:me|all|of|the|installed|local)\\s+)*(?:${possessive}\\s+)?(?:(?:installed|local|minecraft)\\s+)*${subject}(?:\\s+(?:i|we)\\s+have(?:\\s+installed)?|\\s+(?:installed|on (?:this|my|our) (?:computer|laptop|device)))?$`, "i").test(text)
-    || /^(?:(?:please|can you|could you)\s+)?what (?:minecraft )?(?:mods|modifications) (?:do i|do we|are) (?:have |)(?:installed|on (?:this|my|our) (?:computer|laptop|device))$/i.test(text)
-    || /^what (?:minecraft )?mods do (?:i|we) have(?: installed)?$/i.test(text);
+    || /^(?:(?:please|can you|could you)\s+)?(?:what|which) (?:minecraft )?(?:mods|modifications) (?:do i|do we|are) (?:have |)(?:installed|on (?:this|my|our) (?:computer|laptop|device))$/i.test(text)
+    || /^(?:(?:please|can you|could you)\s+)?(?:(?:tell|show) me )?(?:what|which) (?:minecraft )?mods (?:do )?(?:i|we) have(?: installed)?$/i.test(text);
 }
 
 export async function localModInventoryReply(

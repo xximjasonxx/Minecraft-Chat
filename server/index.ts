@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { authenticate, getAuthConfig } from "./auth.ts";
 import { checkClientVersion } from "./client-version.ts";
 import { managedIdentityToken } from "./identity.ts";
-import { isSupportedLoader, isSupportedVersion, liveModSearchEnabled, prepareModRequest, searchMods } from "./mods.ts";
+import { isSupportedLoader, isSupportedVersion, prepareModRequest, searchMods } from "./mods.ts";
 import { CosmosStore, LocalStore } from "./store.ts";
 import { minecraftWriteTestPrompt } from "./types.ts";
 import type { AuthContext, Conversation, Message, ModRequest, ParentSettings, Profile, Store } from "./types.ts";
@@ -296,9 +296,6 @@ async function foundryReply(
   signal.throwIfAborted();
   const fixtureTest = process.env.BLOCKTALK_FIXTURE_TEST_ENABLED === "true"
     && userText === minecraftWriteTestPrompt;
-  const modSearch = context.role === "child" && !fixtureTest && liveModSearchEnabled()
-    && /^(?:(?:please|can you|could you|would you)\s+)*(?:find|search(?: for)?|look up|install)\s/i.test(userText);
-
   let contextSummary = previousSummary;
   let summaryStart = 0;
   if (previousSummary) {
@@ -321,10 +318,6 @@ async function foundryReply(
     ...(fixtureTest ? [{
       role: "system",
       content: 'For this exact diagnostic request only, propose the Blocktalk Sodium download and install test by returning exactly {"type":"fixture_write_test"}. This only proposes a fixed, verified release in a temporary Minecraft fixture. Electron requires confirmation and never touches the real game.',
-    }] : []),
-    ...(modSearch ? [{
-      role: "system",
-      content: 'When the user asks to find or install a Minecraft mod, you can propose one read-only Modrinth lookup: {"type":"mod_search","query":"Sodium","loader":"fabric","gameVersion":"1.21.1"}. Use only an exact mod name or search phrase, loader, and version stated in the current user message. Never include private information or assume defaults. Supported loaders: fabric, forge, neoforge. Supported versions: 1.21.1, 1.21, 1.20.1. If details are missing, ask the user to include the mod, version, and loader together in a search request. This lookup never downloads, installs, or runs anything.',
     }] : []),
   ];
   const currentUser = { role: "user", content: userText };
@@ -380,7 +373,7 @@ async function foundryReply(
     throw new Error(`Azure AI Foundry request failed (${response.status}).`);
   }
   const raw = await readFoundryStream(response);
-  let parsed: { type?: string; text?: string; question?: string; choices?: unknown; query?: unknown; loader?: unknown; gameVersion?: unknown };
+  let parsed: { type?: string; text?: string; question?: string; choices?: unknown };
   try {
     parsed = JSON.parse(raw) as typeof parsed;
   } catch {
@@ -393,37 +386,6 @@ async function foundryReply(
       kind: "answer",
       content: "I can test downloading and installing Sodium for Fabric 1.21.1 in a temporary Minecraft fixture. Nothing has been downloaded or installed yet.",
       fixtureWriteProposed: true,
-      ...contextSummaryUpdate,
-    };
-  }
-  if (parsed.type === "mod_search") {
-    const { query, loader, gameVersion } = parsed;
-    if (!modSearch || Object.keys(parsed).length !== 4 || typeof query !== "string" || query !== query.trim()
-      || !/^[\p{L}\p{N}][\p{L}\p{N} '-]{0,59}$/u.test(query) || privateInformation.test(query) || sensitiveValue.test(query)
-      || !isSupportedLoader(loader) || !isSupportedVersion(gameVersion)) {
-      throw new Error("Azure AI Foundry returned an unexpected mod lookup.");
-    }
-    const contains = (value: string) => {
-      const literal = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const match = new RegExp(`(?<![\\p{L}\\p{N}.])${literal}(?![\\p{L}\\p{N}]|\\.\\d)`, "iu");
-      return match.test(userText);
-    };
-    if (![query, loader, gameVersion].every(contains)) {
-      return { kind: "clarification", content: "Which mod, Minecraft version, and loader should I search for?", ...contextSummaryUpdate };
-    }
-    if (!checkRateLimit(modSearchTimes, context.userId, 20, 5 * 60 * 1000)) {
-      return { kind: "answer", content: "Please wait a moment before searching for more mods.", ...contextSummaryUpdate };
-    }
-    const projects = await searchMods(query, loader, gameVersion, signal);
-    const titles = projects.map(({ title }) => title.trim())
-      .filter((title) => /^[\p{L}\p{N}][\p{L}\p{N} ()'&+_.-]{0,79}$/u.test(title)
-        && !privateInformation.test(title) && !sensitiveValue.test(title))
-      .slice(0, 3);
-    return {
-      kind: "answer",
-      content: titles.length
-        ? `Modrinth lists these matches for Minecraft ${gameVersion} with ${loader}: ${titles.join(", ")}. This was a search only; nothing was downloaded or installed.`
-        : `I found no matching mod to show for Minecraft ${gameVersion} with ${loader}.`,
       ...contextSummaryUpdate,
     };
   }
