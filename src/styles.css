@@ -129,6 +129,30 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .message-meta time { color: #68726a; font: 9px var(--mono); }
 .message-body p { margin: 0; color: #c9d0c9; font-size: 13px; line-height: 1.72; white-space: pre-wrap; overflow-wrap: anywhere; }
 .message-user .message-body p { color: #d7ded6; }
+.message-markdown { color: #c9d0c9; font-size: 13px; line-height: 1.72; overflow-wrap: anywhere; }
+.message-markdown > :first-child { margin-top: 0; }
+.message-body .message-markdown > :last-child { margin-bottom: 0; }
+.message-body .message-markdown p { margin: 0 0 .8em; color: inherit; font-size: inherit; line-height: inherit; white-space: normal; }
+.message-markdown :is(h1, h2, h3, h4, h5, h6) { margin: 1em 0 .4em; color: inherit; font-weight: 650; line-height: 1.35; }
+.message-markdown h1 { font-size: 1.5em; }
+.message-markdown h2 { font-size: 1.3em; }
+.message-markdown :is(h3, h4, h5, h6) { font-size: 1.1em; }
+.message-markdown :is(ul, ol) { margin: .6em 0; padding-left: 1.8em; }
+.message-markdown li { margin: .25em 0; }
+.message-markdown li > p:last-child { margin-bottom: 0; }
+.message-markdown a { color: var(--green); text-decoration: underline; text-underline-offset: 3px; }
+.message-markdown :is(a, pre, .markdown-table):focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+.message-markdown code { padding: .12em .3em; border-radius: 4px; background: #ffffff0d; font: .95em var(--mono); white-space: pre-wrap; }
+.message-markdown pre { max-width: 100%; margin: .8em 0; padding: 12px; border: 1px solid var(--line); border-radius: 7px; background: #0003; white-space: pre-wrap; overflow-wrap: anywhere; }
+.message-markdown pre code { padding: 0; border-radius: 0; background: none; }
+.message-markdown blockquote { margin: .8em 0; padding-left: 12px; border-left: 3px solid var(--green-deep); }
+.message-markdown hr { border: 0; border-top: 1px solid var(--line); }
+.markdown-table { max-width: 100%; overflow-x: auto; margin: .8em 0; }
+.markdown-table table { width: 100%; border-collapse: collapse; font-size: inherit; }
+.markdown-table :is(th, td) { min-width: 6em; padding: 6px 9px; border: 1px solid var(--line); text-align: left; }
+.markdown-table th { background: #ffffff0d; font-weight: 650; }
+.message-markdown .task-list-item { list-style: none; }
+.message-markdown input[type="checkbox"] { margin-right: .5em; }
 .typing-indicator { display: inline-flex; gap: 4px; vertical-align: middle; }
 .typing-indicator i { width: 5px; height: 5px; border-radius: 50%; background: #a2dc8d; animation: pulse 1s infinite ease-in-out; }
 .typing-indicator i:nth-child(2) { animation-delay: .15s; }.typing-indicator i:nth-child(3) { animation-delay: .3s; }
@@ -314,6 +338,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .app-shell[data-theme="light"] .topbar { background: #f7faf6ef; border-color: #d6e1d6; }
 .app-shell[data-theme="light"] .crumb-current,
 .app-shell[data-theme="light"] .message-body p,
+.app-shell[data-theme="light"] .message-markdown,
 .app-shell[data-theme="light"] .message-user .message-body p,
 .app-shell[data-theme="light"] .composer textarea,
 .app-shell[data-theme="light"] .mod-search input,
@@ -337,6 +362,10 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .app-shell[data-theme="light"] .curation-note p { color: #594b1b; }
 .app-shell[data-theme="light"] .toast { color: #243927; background: #eff8ef; border-color: #a5c4a8; }
 .app-shell[data-theme="light"] .toast-error { color: #792d26; background: #fff0ed; border-color: #d7aaa2; }
+.app-shell[data-theme="light"] .message-markdown { --line: #cad9cb; }
+.app-shell[data-theme="light"] .message-markdown a { color: #285d2e; }
+.app-shell[data-theme="light"] .message-markdown :is(pre, code, th) { background: #26372a0a; }
+.app-shell[data-theme="light"] .message-markdown pre code { background: none; }
 
 @media (max-width: 900px) {
   .sidebar { width: 228px; }
@@ -373,6 +402,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
   .composer-hint { font-size: 8px; }
   .message-row { gap: 9px; }
   .message-body p { font-size: 12px; }
+  .message-markdown { font-size: 12px; }
   .tool-view { padding: 35px 17px 27px; }
   .tool-heading h1 { font-size: 29px; letter-spacing: -1px; }
   .tool-heading > p:last-child { font-size: 11px; }

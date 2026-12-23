@@ -12,6 +12,9 @@ test("desktop IPC binds chat proposals and requires separate disclosure for actu
   const selected = join(root, "selected");
   const handlers = new Map();
   const requests = [];
+  const openedLinks = [];
+  const linkErrors = [];
+  let browserUnavailable = false;
   const dialogs = [];
   const answers = [1, 0, 1];
   const app = new EventEmitter();
@@ -29,14 +32,17 @@ test("desktop IPC binds chat proposals and requires separate disclosure for actu
       window = this;
       this.webContents = new EventEmitter();
       this.webContents.mainFrame = { url: "" };
-      this.webContents.setWindowOpenHandler = () => {};
+      this.webContents.setWindowOpenHandler = (handler) => { this.openLink = handler; };
     }
     async loadURL(url) { this.webContents.mainFrame.url = url; ready(); }
     show() {}
   }
   const fakeElectron = {
     app, BrowserWindow: FakeWindow,
-    dialog: { showMessageBox: async (_window, options) => { dialogs.push(options); return { response: answers.shift() }; } },
+    dialog: {
+      showMessageBox: async (_window, options) => { dialogs.push(options); return { response: answers.shift() }; },
+      showErrorBox: (title, message) => { linkErrors.push({ title, message }); },
+    },
     ipcMain: { handle: (name, handler) => handlers.set(name, handler) },
     Menu: { setApplicationMenu() {}, buildFromTemplate: (template) => template },
     safeStorage: {},
@@ -44,7 +50,10 @@ test("desktop IPC binds chat proposals and requires separate disclosure for actu
       webRequest: { onBeforeSendHeaders() {} },
       setPermissionRequestHandler() {}, setPermissionCheckHandler() {}, on() {},
     }) },
-    shell: {},
+    shell: { openExternal: async (url) => {
+      if (browserUnavailable) throw new Error("No default browser");
+      openedLinks.push(url);
+    } },
   };
   const fakeCloud = {
     childRequest, validateOrigin,
@@ -106,6 +115,25 @@ test("desktop IPC binds chat proposals and requires separate disclosure for actu
     await handlers.get("local-cli:revoke")(event, "command");
     await handlers.get("local-cli:revoke")(event, "disclosure");
     assert.equal(await handlers.get("local-cli:scope")(event, "command"), "ask");
+    const dialogCount = dialogs.length;
+    for (const url of ["javascript:alert(1)", "file:///tmp/test", "data:text/html,test", "minecraft://test", "//example.test", "https://user:password@example.test/", "https://", "https://example.test/\n"]) {
+      assert.deepEqual(window.openLink({ url }), { action: "deny" });
+    }
+    assert.equal(dialogs.length, dialogCount);
+    for (const response of [0, 1]) {
+      answers.push(response);
+      assert.deepEqual(window.openLink({ url: "https://example.test/guide" }), { action: "deny" });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(dialogs.at(-1).defaultId, 0);
+      assert.match(dialogs.at(-1).detail, /https:\/\/example.test\/guide/);
+      assert.equal(openedLinks.length, response);
+    }
+    assert.deepEqual(openedLinks, ["https://example.test/guide"]);
+    browserUnavailable = true;
+    answers.push(1);
+    assert.deepEqual(window.openLink({ url: "https://example.test/guide" }), { action: "deny" });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(linkErrors, [{ title: "Could not open link", message: "The link could not be opened in your browser." }]);
   } finally {
     Module._load = originalLoad;
     app.emit("before-quit");
