@@ -8,6 +8,13 @@ import { localChatIntent } from "./local-chat";
 import type { Conversation, ModProject, Role, SessionData } from "./types";
 
 type View = "chat" | "mods" | "settings";
+type CliScope = "ask" | "session" | "app" | "unknown";
+type LocalCommandEntry = {
+  id: string;
+  conversationId: string;
+  command: string;
+  message: string;
+};
 
 const icons = {
   spark: <svg viewBox="0 0 24 24"><path d="m12 2 1.6 6.4L20 10l-6.4 1.6L12 18l-1.6-6.4L4 10l6.4-1.6L12 2Z" /><path d="m19 15 .8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15Z" /></svg>,
@@ -73,6 +80,8 @@ function App() {
   const [folderReadError, setFolderReadError] = useState(false);
   const [modActionScope, setModActionScope] = useState<"ask" | "session" | "app" | "unknown">("unknown");
   const [modInstallScope, setModInstallScope] = useState<"ask" | "session" | "app" | "unknown">("unknown");
+  const [commandScope, setCommandScope] = useState<CliScope>("unknown");
+  const [disclosureScope, setDisclosureScope] = useState<CliScope>("unknown");
   const [savedNotice, setSavedNotice] = useState("");
   const [deleting, setDeleting] = useState(false);
   const [companionStatus, setCompanionStatus] = useState("Not checked");
@@ -81,6 +90,7 @@ function App() {
   const [localDiagnosticResult, setLocalDiagnosticResult] = useState<{ conversationId: string | null; message: string } | null>(null);
   const [inventoryResult, setInventoryResult] = useState<{ conversationId: string | null; prompt: string; message: string; names: string[] } | null>(null);
   const [chatModInstall, setChatModInstall] = useState<{ conversationId: string | null; prompt: string; request: ChatModInstall | null; message: string; projects: ModProject[] | null } | null>(null);
+  const [localCommands, setLocalCommands] = useState<LocalCommandEntry[]>([]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -263,7 +273,7 @@ function App() {
     const content = text.trim();
     if (!content || busy || deleting) return;
     const intent = localChatIntent(content);
-    if (intent?.kind === "install" || intent?.kind === "command-unavailable") {
+    if (intent?.kind === "install" || (intent?.kind === "command-unavailable" && authMode !== "device")) {
       const request = intent.kind === "install" && intent.request !== "details-needed" ? intent.request : null;
       setDraft("");
       setError("");
@@ -358,7 +368,7 @@ function App() {
       const messagePath = `/api/conversations/${encodeURIComponent(conversation.id)}/messages`;
       const response = await apiFetch(messagePath, role, {
         method: "POST",
-        body: JSON.stringify({ content }),
+        body: JSON.stringify({ content, ...(authMode === "device" ? { localTools: true } : {}) }),
       });
       if (!response.ok || !response.body) {
         const body = await response.json().catch(() => null) as { error?: string } | null;
@@ -370,6 +380,7 @@ function App() {
       let buffer = "";
       let completed: Conversation | null = null;
       let proposedFixture = false;
+      let proposedCommand = false;
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
@@ -379,7 +390,7 @@ function App() {
         for (const event of events) {
           const line = event.split("\n").find((part) => part.startsWith("data: "));
           if (!line) continue;
-          const data = JSON.parse(line.slice(6)) as { type: string; delta?: string; conversation?: Conversation; choices?: string[]; error?: string; fixtureWriteProposed?: boolean };
+          const data = JSON.parse(line.slice(6)) as { type: string; delta?: string; conversation?: Conversation; choices?: string[]; error?: string; fixtureWriteProposed?: boolean; localCommandProposed?: unknown };
           if (data.type === "token" && data.delta) {
             setActive((current) => current ? {
               ...current,
@@ -390,6 +401,7 @@ function App() {
           } else if (data.type === "done" && data.conversation) {
             completed = data.conversation;
             proposedFixture = content === minecraftWriteTestPrompt && authMode === "device" && data.fixtureWriteProposed === true;
+            proposedCommand = authMode === "device" && Boolean(data.localCommandProposed);
           } else if (data.type === "clarification" && data.choices) {
             setActive((current) => current ? {
               ...current,
@@ -409,6 +421,7 @@ function App() {
           ...current,
           conversations: [completed!, ...current.conversations.filter((item) => item.id !== completed!.id)],
         } : current);
+        if (proposedCommand) await runLocalCommandLoop(completed.id);
       }
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 401) {
@@ -424,6 +437,55 @@ function App() {
       setBusy(false);
       textareaRef.current?.focus({ preventScroll: true });
     }
+  }
+
+  async function runLocalCommandLoop(conversationId: string) {
+    if (!window.blocktalkDesktop) return;
+    for (let turn = 0; turn < 8; turn++) {
+      const local = await window.blocktalkDesktop.runLocalCommand(conversationId);
+      if (local.status === "cancelled") {
+        setLocalCommands((current) => [...current, {
+          id: crypto.randomUUID(), conversationId, command: "",
+          message: "Local command canceled; nothing was run.",
+        }]);
+        return;
+      }
+      const entry: LocalCommandEntry = {
+        id: local.id, conversationId, command: local.command,
+        message: "Command finished. Review its output in the local dialog.",
+      };
+      setLocalCommands((current) => [...current, entry]);
+      const shared = await window.blocktalkDesktop.shareLocalCommandResult(conversationId, local.id);
+      if (shared.status === "cancelled") {
+        setLocalCommands((current) => current.map((item) => item.id === local.id
+          ? { ...item, message: `${item.message} Output was not sent to the backend or model.` } : item));
+        return;
+      }
+      if (shared.response.status < 200 || shared.response.status >= 300
+        || shared.response.contentType !== "text/event-stream") {
+        throw new Error("The shared command result could not be processed by the backend.");
+      }
+      let finished = false;
+      let proposed = false;
+      for (const event of shared.response.body.split(/\r?\n\r?\n/)) {
+        const line = event.split(/\r?\n/).find((part) => part.startsWith("data: "));
+        if (!line) continue;
+        const data = JSON.parse(line.slice(6)) as { type: string; error?: string; conversation?: Conversation; localCommandProposed?: unknown };
+        if (data.type === "error") throw new Error(data.error || "The shared command result could not be processed.");
+        if (data.type === "done" && data.conversation) {
+          finished = true;
+          proposed = Boolean(data.localCommandProposed);
+          setActive((current) => current?.id === conversationId ? data.conversation! : current);
+          setSession((current) => current ? {
+            ...current,
+            conversations: [data.conversation!, ...current.conversations.filter((item) => item.id !== conversationId)],
+          } : current);
+        }
+      }
+      if (!finished) throw new Error("The backend did not finish responding to the command result.");
+      if (!proposed) return;
+    }
+    throw new Error("Stopped after eight local commands. Ask again to continue.");
   }
 
   async function searchChatMod() {
@@ -685,6 +747,37 @@ function App() {
   useEffect(() => {
     if (!window.blocktalkDesktop || view !== "settings") return;
     let active = true;
+    setCommandScope("unknown");
+    setDisclosureScope("unknown");
+    void Promise.all([
+      window.blocktalkDesktop.localCommandScope("command"),
+      window.blocktalkDesktop.localCommandScope("disclosure"),
+    ]).then(([command, disclosure]) => {
+      if (active) {
+        setCommandScope(command);
+        setDisclosureScope(disclosure);
+      }
+    }).catch(() => {
+      if (active) setError("Could not read local command approval settings.");
+    });
+    return () => { active = false; };
+  }, [view, minecraftFolder]);
+
+  async function revokeLocalApproval(kind: "command" | "disclosure") {
+    if (!window.blocktalkDesktop) return;
+    try {
+      await window.blocktalkDesktop.revokeLocalCommandScope(kind);
+      if (kind === "command") setCommandScope("ask");
+      else setDisclosureScope("ask");
+      setSavedNotice(kind === "command" ? "Local command approval revoked." : "Output sharing approval revoked.");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not revoke local approval.");
+    }
+  }
+
+  useEffect(() => {
+    if (!window.blocktalkDesktop || view !== "settings") return;
+    let active = true;
     const readId = ++installScopeReadId.current;
     setModInstallScope("unknown");
     void window.blocktalkDesktop.modInstallScope().then((scope) => {
@@ -885,6 +978,15 @@ function App() {
                         <p>Searching sends “{chatModInstall.request.query}”, {chatModInstall.request.loader}, and Minecraft {chatModInstall.request.gameVersion} to Modrinth. Do not send private information.</p>
                         <button className="small-primary" disabled={busy} onClick={() => void searchChatMod()}>Search Modrinth</button>
                       </>}
+                      {localCommands.filter((entry) => entry.conversationId === active?.id).map((entry) => (
+                        <article key={entry.id} className="message-row message-assistant">
+                          <Avatar small /><div className="message-body">
+                            <div className="message-meta"><strong>Blocktalk · local command</strong></div>
+                            {entry.command && <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{entry.command}</pre>}
+                            <p role="status">{entry.message}</p>
+                          </div>
+                        </article>
+                      ))}
                       {chatModInstall.projects && chatModInstall.projects.length > 0 && <ul>{chatModInstall.projects.map((project) => <li key={project.projectId}><strong>{project.title}</strong> — {project.description} <button className="small-primary" disabled={busy} onClick={() => void installChatMod(project)}>Install {project.title}</button></li>)}</ul>}
                     </div></article>
                   </>}
@@ -985,6 +1087,14 @@ function App() {
                 <p>Modrinth downloads only, separately authorized from enable/disable. Installed mods can execute code when Minecraft starts.</p>
                 <p role="status">{modInstallScope === "app" ? "Always allowed for the selected folder until revoked." : modInstallScope === "session" ? "Allowed for the selected folder until Blocktalk closes." : modInstallScope === "ask" ? "Ask before each installation." : "Approval status unavailable or loading."}</p>
                 <button className="small-primary" type="button" disabled={busy} onClick={() => void revokeModInstall()}>Revoke installation approval</button>
+              </section>}
+              {window.blocktalkDesktop && <section className="settings-card wide-card">
+                <div className="card-kicker"><span className="card-icon">◈</span> LOCAL COMMANDS</div>
+                <p>Commands start in the selected Minecraft folder, but are not confined there. They can access other files, change your laptop, and use the network with your user permissions. Commands can transmit data independently of output-sharing approval, and background processes may keep running after commands finish or approval is revoked.</p>
+                <p role="status">Commands: {commandScope === "app" ? "Always allowed until revoked." : commandScope === "session" ? "Allowed until Blocktalk closes." : commandScope === "ask" ? "Ask each time." : "Approval status unavailable or loading."}</p>
+                <button className="small-primary" type="button" disabled={busy} onClick={() => void revokeLocalApproval("command")}>Revoke command approval</button>
+                <p role="status">Sending command output to the backend and model: {disclosureScope === "app" ? "Always allowed until revoked." : disclosureScope === "session" ? "Allowed until Blocktalk closes." : disclosureScope === "ask" ? "Ask each time." : "Approval status unavailable or loading."}</p>
+                <button className="small-primary" type="button" disabled={busy} onClick={() => void revokeLocalApproval("disclosure")}>Revoke output sharing approval</button>
               </section>}
               <section className="settings-card">
                 <div className="card-kicker"><span className="card-icon">◈</span> COMPANION</div>

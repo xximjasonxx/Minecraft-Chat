@@ -13,6 +13,10 @@ contextBridge.exposeInMainWorld("blocktalkDesktop", {
   modInstallScope: () => ipcRenderer.invoke("minecraft:mod-install-scope"),
   revokeModInstall: () => ipcRenderer.invoke("minecraft:revoke-mod-install"),
   chooseMinecraftFolder: () => ipcRenderer.invoke("minecraft:choose-folder"),
+  localCommandScope: (kind) => ipcRenderer.invoke("local-cli:scope", kind),
+  revokeLocalCommandScope: (kind) => ipcRenderer.invoke("local-cli:revoke", kind),
+  runLocalCommand: (conversationId) => ipcRenderer.invoke("local-cli:run", conversationId),
+  shareLocalCommandResult: (conversationId, id) => ipcRenderer.invoke("local-cli:share", conversationId, id),
   runFixtureWrite: () => ipcRenderer.invoke("fixture:write"),
 });
 
